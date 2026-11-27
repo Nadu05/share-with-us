@@ -30,3 +30,70 @@ The networking layer is **hand-built in Java** (no framework manages sockets). S
 | **Member 3** | Chunked Binary Streaming, SHA-256 & Host State Migration | `TCP 5000` | [MEMBER_3_FILE_OWNERSHIP.md](docs/members/MEMBER_3_FILE_OWNERSHIP.md) |
 | **Member 4** | Direct P2P JSSE TLS 1.3 + AES-256-GCM Encrypted Transfer | `TCP 5001` | [MEMBER_4_PRIVATE_TLS.md](docs/members/MEMBER_4_PRIVATE_TLS.md) |
 | **Member 5** | Raw `ServerSocket` HTTP/1.1 Token Gateway + Local Auth & Saved Area | `HTTP 8080` | [MEMBER_5_HTTP_AUTH.md](docs/members/MEMBER_5_HTTP_AUTH.md) |
+
+## Development Environment Setup Guide (From Scratch)
+
+Follow these steps to set up the project locally from a fresh machine before starting implementation.
+
+### 1. Prerequisites
+Install the following tools and verify them in your terminal:
+
+- **Java Development Kit (JDK) 21** (e.g., Eclipse Temurin / OpenJDK 21)
+  ```bash
+  java -version   # Should show version "21.x.x"
+  ```
+- **Apache Maven 3.9+**
+  ```bash
+  mvn -version    # Should show Maven 3.9.x and Java 21
+  ```
+- **Git**
+  ```bash
+  git --version
+  ```
+- **IDE (Recommended):** IntelliJ IDEA (Community or Ultimate) or VS Code with the *Extension Pack for Java* and *Maven for Java*.
+
+### 2. Clone the Repository & Check Out Your Branch
+```bash
+git clone https://github.com/Nadu05/share-with-us.git
+cd share-with-us
+```
+
+Check out your assigned branch (see the Team Workload Matrix above):
+- Member 1: `git checkout member-1/discovery`
+- Member 2: `git checkout member-2/nio-chat`
+- Member 3: `git checkout member-3/file-ownership`
+- Member 4: `git checkout member-4/private-tls`
+- Member 5: `git checkout member-5/http-auth`
+
+### 3. Verify Dependencies, Tests, and JavaFX Launch
+Maven will automatically download JavaFX 21, Spring Data JPA, H2, and BCrypt on the first run:
+```bash
+# 1. Compile and run the initial Spring/config tests
+mvn clean test
+
+# 2. Launch the JavaFX desktop shell
+mvn javafx:run
+```
+If the window opens showing **"Share With Us – Initial Setup Ready"**, your environment is ready.
+
+> **Linux Note:** If you are running in a headless/SSH environment, use `xvfb-run mvn javafx:run`.
+> **IDE Note:** In IntelliJ IDEA, open `pom.xml` as a Maven project and run `ShareWithUsApplication.main()`.
+
+### 4. Running Multiple Instances on One Machine (Local Testing)
+Because H2 runs in file mode and sockets bind to fixed default ports (`5000`, `5001`, `5002`, `8080`), override the ports and H2 database path when launching a second instance on the same computer:
+```bash
+mvn javafx:run -Djavafx.args="--app.ports.control=5010 --app.ports.tls=5011 --app.ports.discovery=5012 --app.ports.http=8081 --spring.datasource.url=jdbc:h2:file:./data/peer2"
+```
+
+### 5. LAN / Wi-Fi Firewall Rules (Testing Across Devices)
+When testing across multiple laptops on the same Wi-Fi network, allow inbound/outbound traffic on:
+- **UDP `5002`** (LAN discovery & heartbeats)
+- **TCP `5000`** (NIO control & group chat/files)
+- **TCP `5001`** (Direct P2P TLS)
+- **TCP `8080`** (HTTP download links)
+
+### 6. Branch & PR Workflow
+1. Always commit your work to your own `member-*` branch.
+2. Pull updates from `dev` regularly (`git pull origin dev`) to stay in sync with shared interfaces.
+3. Open a Pull Request from your `member-*` branch into `dev` once your checklist items pass.
+4. Merge `dev` into `main` only after integration testing across all 5 modules.
