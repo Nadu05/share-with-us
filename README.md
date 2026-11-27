@@ -18,6 +18,8 @@ The networking layer is **hand-built in Java** (no framework manages sockets). S
 - **[Finalized Design Document (v1.0)](docs/DESIGN_DOCUMENT.md)** — Complete requirements, finalized decisions, data model, security model, and build plan.
 - **[System Architecture & Diagrams](docs/ARCHITECTURE.md)** — LAN host-based topology, internal node architecture, and Mermaid sequence diagrams for all key flows.
 - **[Wire Protocols & Port Specification](docs/PROTOCOLS.md)** — Packet formats, NIO framing, TLS/AES-GCM handshake, HTTP endpoints, and port configurability.
+- **[UI Design Guidelines](docs/ui/UI_DESIGN_GUIDELINES.md)** — JavaFX 21 design tokens, layout grid, component specs, validation states, and FXML ownership.
+- **[Screen Flow & Wireframes](docs/ui/SCREEN_FLOW_AND_WIREFRAMES.md)** — Navigation flow diagram and wireframe specifications for all 5 screens.
 
 ## Team Workload Matrix (5 Members)
 
