@@ -9,15 +9,26 @@ Owns the **core TCP 5000 non-blocking server/client engine**, **length-prefixed 
   - **Length-Prefixed Binary Framing:** Reading and writing `[4-byte int32 length][2-byte uint16 type][payload]` into `ByteBuffer`s to cleanly handle partial reads and coalesced TCP packets.
   - **Selector + Worker Pool Decoupling:** Offloading H2 database writes and membership checks to a fixed worker thread pool, then queuing outbound `ByteBuffer` frames and calling `selector.wakeup()`.
 
-## 3. Responsibilities (JavaFX, Services & Data)
-- **`NioControlServer` & `NioControlClient`:** Manages host listening socket (configurable port `5000`) and member client connections, plus handler registration by message type code.
-- **`RoomService`:** Room creation (generating unique `invite_code`), join request handling (`JOIN_REQUEST` `0x01`, `JOIN_RESPONSE` `0x02`), 20-member cap enforcement, member removal/leave (`MEMBER_CONTROL` `0x07`), and room deletion.
-- **`ChatService`:** Group text message broadcast (`CHAT_MSG` `0x03`) to all active room members.
-- **JavaFX UI Tasks:**
-  - Create Room & Join by Invite Code dialogs.
-  - Host Pending Join Requests panel (Accept / Reject buttons).
-  - Group Chat view + Member list sidebar (Kick / Leave / Delete Room actions).
-- **H2 / JPA Entities:** `Room`, `RoomMember`, `JoinRequest`, `Message` (group messages with `recipient_id = null`).
+## 3. Frontend & Backend Boundaries
+
+### Frontend (JavaFX)
+- **Owns:**
+  - `CreateRoomDialog.fxml` & `JoinByCodeDialog.fxml` — room creation and invite-code entry forms.
+  - `JoinRequestsPanel.fxml` & `JoinRequestsController` — host view for Accept / Reject buttons on pending requests.
+  - `GroupChatView.fxml` & `GroupChatController` — group text message feed, text input box, and Member List sidebar (Kick / Leave / Delete Room actions).
+- **Plugs Into:** Member 5's `MainWindow`; embeds Member 1's `PresenceBadge` in the Member List and Member 3's file attachment cards in the chat feed.
+
+### Backend (Network, Services & H2)
+- **Owns:**
+  - `NioControlServer` & `NioControlClient` — single-`Selector` TCP `5000` engine, length-prefixed framing, and worker pool dispatch.
+  - `RoomService` — room lifecycle, invite codes, join approval, 20-member cap, member removal/leave, and `PEER_LOOKUP` (`0x06`).
+  - `ChatService` — group text message validation and broadcast (`CHAT_MSG` `0x03`).
+- **H2 / JPA Entities:** `Room`, `RoomMember`, `JoinRequest`, `Message` (group messages where `recipient_id = null`).
+
+### Strict Boundary (Does NOT Own)
+- Does **not** implement UDP `5002` discovery/heartbeats (Member 1).
+- Does **not** implement chunked file transfers, SHA-256 checks, 7-day cleanup, or ownership history migration (Member 3).
+- Does **not** handle private 1-to-1 chat or TCP `5001` TLS (Member 4).
 
 ## 4. Interface Contracts with Other Members
 - **Provides to Member 1 (`UDP 5002`):** Callback/event when local user creates or deletes a room so UDP beacons advertise it.

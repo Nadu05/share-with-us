@@ -9,14 +9,24 @@ Owns **private text messages and private file transfers (up to 25 MB)** sent **d
   - Performing a **JSSE TLS 1.3** handshake on `TCP 5001` and sealing payloads with **AES-256-GCM** (12-byte random IV + 128-bit auth tag).
   - Computing and verifying **SHA-256** checksums on private files and sending an encrypted `TRANSFER_ACK`.
 
-## 3. Responsibilities (JavaFX, Services & Data)
-- **`PrivateTlsPeer`:** Runs the `SSLServerSocket` listener on port `5001` and initiates outbound `SSLSocket` connections for private text and private files.
-- **`CryptoHelper`:** Manages self-signed/local X.509 keystores for JSSE TLS and AES-256-GCM encryption/decryption + SHA-256 digesting.
-- **`PrivateChatService`:** Sends/receives direct private messages and private files (<= 25 MB) and persists them locally on sender/recipient devices only.
-- **JavaFX UI Tasks:**
-  - Direct Message (1-to-1) conversation view triggered from the room member list.
-  - Private file attachment picker and encryption/integrity status badge.
-- **H2 / JPA Entities:** Local `Message` and `FileRecord` rows where `recipient_id != null` (stored only on sender and recipient devices, never on the host).
+## 3. Frontend & Backend Boundaries
+
+### Frontend (JavaFX)
+- **Owns:**
+  - `PrivateChatView.fxml` & `PrivateChatController` — 1-to-1 direct message window/tab, encrypted text input, private file picker (<= 25 MB), and TLS/SHA-256 verification badge.
+- **Plugs Into:** Member 5's `MainWindow` and is launched by clicking a member in Member 2's Member List sidebar.
+
+### Backend (Network, Services & H2)
+- **Owns:**
+  - `PrivateTlsPeer` — TCP `5001` `SSLServerSocket` listener and outbound `SSLSocket` direct P2P client.
+  - `CryptoHelper` — JSSE `SSLContext` keystore setup, `AES-256-GCM` encryption/decryption (12-byte IV + 128-bit tag), and SHA-256 digest verification.
+  - `PrivateChatService` — direct private text and private file transfer orchestration via `PEER_LOOKUP` (`0x06`).
+- **H2 / JPA Entities:** `Message` and `FileRecord` rows where `recipient_id != null` (stored strictly on sender and recipient devices, never on the host).
+
+### Strict Boundary (Does NOT Own)
+- Does **not** send private messages or private files through the Room Host on TCP `5000` (direct P2P only).
+- Does **not** handle group chat or group file transfers (Members 2 and 3).
+- Does **not** handle password hashing/BCrypt or HTTP `8080` links (Member 5).
 
 ## 4. Interface Contracts with Other Members
 - **Consumes from Member 1 (`UDP 5002`):** Checks whether the target recipient is currently online before initiating a direct transfer.

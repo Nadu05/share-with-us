@@ -10,13 +10,24 @@ Owns **zero-configuration LAN discovery and real-time presence** so users on the
   - **Heartbeat Timeout State Machine:** Tracking `lastSeenTimestamp` per `userId` and `roomId`, transitioning peers/rooms to **offline** after **8000 ms** of silence (4 missed heartbeats).
   - Handling configurable ports so multiple instances on `localhost` can still discover each other during testing.
 
-## 3. Responsibilities (JavaFX, Services & Data)
-- **`DiscoveryService`:** Broadcasts local node info (`userId`, `username`, `controlPort`, `tlsPort`, `httpPort`) and any locally hosted rooms (`roomId`, `roomName`, `memberCount`, `maxMembers`).
-- **`PresenceService`:** Maintains an observable `ConcurrentHashMap<String, PeerStatus>` for online/offline indicators and discovered room list.
-- **JavaFX UI Tasks:**
-  - Discovered Rooms browser panel (live list + search-by-name filter).
-  - Online/Offline status badges next to room members.
-- **H2 / Persistence Tasks:** None required for transient presence (updates `last_known_ip` on `RoomMember` via callback to Member 2).
+## 3. Frontend & Backend Boundaries
+
+### Frontend (JavaFX)
+- **Owns:**
+  - `DiscoveryView.fxml` & `DiscoveryController` — live list of discovered LAN rooms, search-by-name filter, member count (`x / 20`), and "Request Join" trigger.
+  - `PresenceBadge` UI component — reusable online/offline status dot/label bound to `PresenceService` for room member lists.
+- **Plugs Into:** Member 5's main JavaFX application shell (`MainWindow`).
+
+### Backend (Network, Services & H2)
+- **Owns:**
+  - `DiscoveryService` — UDP `5002` `DatagramSocket` broadcaster (2000 ms) and listener thread.
+  - `PresenceService` — 8000 ms timeout tracker (`ConcurrentHashMap<String, PeerStatus>`).
+- **H2 / Data:** No dedicated tables; updates transient `last_known_ip` on `RoomMember` via Member 2's callback.
+
+### Strict Boundary (Does NOT Own)
+- Does **not** open TCP `5000` connections or handle join approvals (Member 2).
+- Does **not** handle login/registration screens or JavaFX `MainWindow` shell (Member 5).
+- Does **not** store or transfer chat messages or files (Members 2, 3, 4).
 
 ## 4. Interface Contracts with Other Members
 - **Provides to Member 2 (`TCP 5000`):** `List<DiscoveredRoom>` (including `hostIp` and `controlPort`) so users can click a discovered room to send a `JOIN_REQUEST`.

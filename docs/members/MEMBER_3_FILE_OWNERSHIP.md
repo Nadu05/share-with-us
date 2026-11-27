@@ -9,14 +9,25 @@ Owns **group file transfers (up to 25 MB)** over the TCP 5000 NIO channel, **SHA
   - Streaming chunks asynchronously via the worker pool without blocking Member 2's NIO `Selector` thread, and verifying the computed SHA-256 digest before persisting/broadcasting.
   - **Host Ownership Migration Protocol (`OWNERSHIP_TRANSFER` `0x08`):** Serializing and transferring the last 7 days of `Message`, `FileRecord`, and `RoomMember` state over TCP to the new host before the old host steps down, plus handling host pause/resume state on unexpected disconnect.
 
-## 3. Responsibilities (JavaFX, Services & Data)
-- **`GroupFileService`:** Enforces the 25 MB limit, generates UUID filenames on disk, computes/verifies SHA-256, and coordinates chunked upload/download over TCP 5000.
-- **`RetentionCleanupJob`:** Scheduled background task on the host that deletes group `Message` and `FileRecord` entries (and unreferenced disk files) older than 7 days.
-- **`OwnershipService`:** Implements host pause/resume detection and the `OWNERSHIP_OFFER` -> history snapshot transfer -> `OWNERSHIP_ACK` -> `HOST_CHANGED` broadcast flow.
-- **JavaFX UI Tasks:**
-  - Group file upload button, transfer progress bar, and file attachment cards in group chat.
-  - "Transfer Ownership & Leave" modal for the Room Host.
-- **H2 / JPA Entities:** `FileRecord` (group files with `recipient_id = null`), plus snapshot export/import queries for `Message`, `FileRecord`, and `RoomMember`.
+## 3. Frontend & Backend Boundaries
+
+### Frontend (JavaFX)
+- **Owns:**
+  - `FileUploadBar` & `GroupFileCard` UI components — file picker (25 MB validation), upload/download progress bar, and file attachment card inside `GroupChatView`.
+  - `TransferOwnershipDialog.fxml` & `TransferOwnershipController` — host modal to select a successor member and trigger ownership transfer + leave.
+- **Plugs Into:** Member 2's `GroupChatView` (file upload button & cards) and Member List sidebar (Transfer Ownership trigger).
+
+### Backend (Network, Services & H2)
+- **Owns:**
+  - `GroupFileService` — `FILE_META` (`0x04`) and `FILE_CHUNK` (`0x05`) streaming handlers, UUID disk storage, and SHA-256 verification.
+  - `RetentionCleanupJob` — scheduled daily host job deleting group `Message` and `FileRecord` rows (and disk files) older than 7 days.
+  - `OwnershipService` — host pause/resume handling and `OWNERSHIP_TRANSFER` (`0x08`) 7-day history snapshot migration over TCP `5000`.
+- **H2 / JPA Entities:** `FileRecord` (group files where `recipient_id = null`) + 7-day snapshot export/import queries.
+
+### Strict Boundary (Does NOT Own)
+- Does **not** manage the NIO `Selector` loop or group text chat (Member 2).
+- Does **not** handle private encrypted files over TCP `5001` (Member 4).
+- Does **not** serve HTTP `8080` download links or manage the local Saved area (Member 5).
 
 ## 4. Interface Contracts with Other Members
 - **Consumes from Member 2 (`TCP 5000`):** Registers `0x04` (`FILE_META`), `0x05` (`FILE_CHUNK`), and `0x08` (`OWNERSHIP_TRANSFER`) handlers on `NioControlServer` / `NioControlClient`.
