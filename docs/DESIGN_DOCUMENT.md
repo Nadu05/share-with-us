@@ -1,4 +1,4 @@
-# Group Chat & File Sharing App – Design Document
+# Share With Us (`share-with-us`) – Design Document
 
 *Status: Finalized v1.0 (LAN Host-Based Architecture)*
 

@@ -1,4 +1,4 @@
-# Group Chat & File Sharing App (LAN P2P)
+# Share With Us (`share-with-us`)
 
 A JavaFX desktop application for **local Wi-Fi / LAN** group chat and file sharing with **no central server**. Any user on the same network can start a chat room on their own device (becoming the room host), while other users automatically discover rooms on the LAN, request to join, and exchange group or private messages and files.
 
