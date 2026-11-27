@@ -18,3 +18,13 @@ The networking layer is **hand-built in Java** (no framework manages sockets). S
 - **[Finalized Design Document (v1.0)](docs/DESIGN_DOCUMENT.md)** — Complete requirements, finalized decisions, data model, security model, and build plan.
 - **[System Architecture & Diagrams](docs/ARCHITECTURE.md)** — LAN host-based topology, internal node architecture, and Mermaid sequence diagrams for all key flows.
 - **[Wire Protocols & Port Specification](docs/PROTOCOLS.md)** — Packet formats, NIO framing, TLS/AES-GCM handshake, HTTP endpoints, and port configurability.
+
+## Team Workload Matrix (5 Members)
+
+| Member | Core Network Concept | Port / Protocol | Scope Document |
+| --- | --- | --- | --- |
+| **Member 1** | UDP Broadcast & Heartbeat Timeout State Machine | `UDP 5002` | [MEMBER_1_DISCOVERY.md](docs/members/MEMBER_1_DISCOVERY.md) |
+| **Member 2** | Java NIO Single-Selector Event Loop & Length-Prefixed Framing | `TCP 5000` | [MEMBER_2_NIO_CHAT.md](docs/members/MEMBER_2_NIO_CHAT.md) |
+| **Member 3** | Chunked Binary Streaming, SHA-256 & Host State Migration | `TCP 5000` | [MEMBER_3_FILE_OWNERSHIP.md](docs/members/MEMBER_3_FILE_OWNERSHIP.md) |
+| **Member 4** | Direct P2P JSSE TLS 1.3 + AES-256-GCM Encrypted Transfer | `TCP 5001` | [MEMBER_4_PRIVATE_TLS.md](docs/members/MEMBER_4_PRIVATE_TLS.md) |
+| **Member 5** | Raw `ServerSocket` HTTP/1.1 Token Gateway + Local Auth & Saved Area | `HTTP 8080` | [MEMBER_5_HTTP_AUTH.md](docs/members/MEMBER_5_HTTP_AUTH.md) |

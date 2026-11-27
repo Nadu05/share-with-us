@@ -129,3 +129,15 @@ Stored locally on each device (with Room/Member/JoinRequest/Group Message data r
 6. **HTTP 8080 Gateway:** Implement raw HTTP/1.1 token-based file downloads (`GET /download?token=...`).
 7. **Ownership Transfer & Saved Area:** Implement host pause/resume, ownership transfer with 7-day history migration, and local Saved area snapshots.
 8. **Multi-Instance Testing & Polish:** Verify multi-node LAN behavior with configurable ports on localhost and across Wi-Fi devices.
+
+## 10. Team Workload Matrix (5 Members)
+
+Each member owns at least one core hand-built networking concept alongside its corresponding JavaFX views and H2 entities:
+
+| Member | Core Network Concept | Port / Protocol | Scope Document |
+| --- | --- | --- | --- |
+| **Member 1** | UDP Broadcast (`DatagramSocket`) & 8000 ms Timeout State Machine | `UDP 5002` | [MEMBER_1_DISCOVERY.md](members/MEMBER_1_DISCOVERY.md) |
+| **Member 2** | Java NIO Single-Selector Loop & Length-Prefixed Framing | `TCP 5000` | [MEMBER_2_NIO_CHAT.md](members/MEMBER_2_NIO_CHAT.md) |
+| **Member 3** | Chunked Streaming Protocol, SHA-256 & Ownership State Migration | `TCP 5000` | [MEMBER_3_FILE_OWNERSHIP.md](members/MEMBER_3_FILE_OWNERSHIP.md) |
+| **Member 4** | Direct P2P JSSE TLS 1.3 + AES-256-GCM Encrypted Transfer | `TCP 5001` | [MEMBER_4_PRIVATE_TLS.md](members/MEMBER_4_PRIVATE_TLS.md) |
+| **Member 5** | Raw `ServerSocket` HTTP/1.1 Token Gateway + BCrypt Auth & Saved Area | `HTTP 8080` | [MEMBER_5_HTTP_AUTH.md](members/MEMBER_5_HTTP_AUTH.md) |
