@@ -1,0 +1,108 @@
+SHARE WITH US (share-with-us)
+DEVELOPMENT UNLOCK SEQUENCE (UNBLOCKING ORDER FOR ALL 5 MEMBERS)
+================================================================
+
+Goal: Build components in the exact order that unblocks dependent members
+as early as possible, avoiding merge conflicts and waiting time.
+
+------------------------------------------------------------------------
+STAGE 0: ALREADY COMPLETED (FOUNDATION)
+------------------------------------------------------------------------
+[DONE] Shared Maven + JavaFX 21 + Spring Boot (JPA/H2/BCrypt) skeleton
+[DONE] AppProperties.java (ports 5000, 5001, 5002, 8080, limits)
+[DONE] MessageType.java (0x01 - 0x09 wire codes)
+[DONE] Branches: main, dev, member-1..5
+
+------------------------------------------------------------------------
+STAGE 1: INDEPENDENT CORE UNLOCKS (START IN PARALLEL)
+------------------------------------------------------------------------
+Each member starts here with ZERO dependencies on other members:
+
+1. Member 5 (member-5/http-auth):
+   - Build: User entity + AuthService (BCrypt, case-insensitive username)
+   - Build: MainWindow.fxml shell + styles/theme.css + AuthView.fxml
+   -> UNLOCKS: All members (M1, M2, M3, M4) can mount their JavaFX views
+               into MainWindow.fxml and get the logged-in User session.
+
+2. Member 2 (member-2/nio-chat):
+   - Build: FrameCodec (4-byte length + 2-byte MessageType + payload)
+   - Build: FrameHandler interface + NioControlServer / NioControlClient
+            (single Selector thread + worker pool on TCP 5000)
+   -> UNLOCKS:
+      * Member 3 (registers 0x04 FILE_META, 0x05 FILE_CHUNK, 0x08 OWNERSHIP_TRANSFER)
+      * Member 4 (calls 0x06 PEER_LOOKUP for recipient IP:5001)
+      * Member 5 (calls 0x09 TOKEN_REQUEST for HTTP 8080 download links)
+
+3. Member 1 (member-1/discovery):
+   - Build: DiscoveryService (UDP 5002 broadcast every 2000 ms)
+   - Build: PresenceService (8000 ms offline timeout tracker)
+   -> UNLOCKS:
+      * Member 2 (gets discovered rooms list to send JOIN_REQUEST on TCP 5000)
+      * Member 4 (checks if target peer is online before P2P TLS transfer)
+
+4. Member 3 (member-3/file-ownership):
+   - Build: FileRecord JPA entity + UUID disk storage + SHA-256 helper
+   -> UNLOCKS: Local file persistence ready as soon as Member 2's NIO
+               FrameHandler hooks are available.
+
+5. Member 4 (member-4/private-tls):
+   - Build: CryptoHelper (JSSE TLS 1.3 keystore + AES-256-GCM + SHA-256)
+   - Build: PrivateTlsPeer listener on TCP 5001
+   -> UNLOCKS: Ready to accept direct P2P encrypted connections as soon as
+               Member 2 provides PEER_LOOKUP (0x06).
+
+------------------------------------------------------------------------
+STAGE 2: FIRST INTEGRATION UNLOCK (MERGE #1 -> dev)
+------------------------------------------------------------------------
+Dependencies resolved in this stage:
+- Member 1 -> Member 2: DiscoveredRoom (hostIp, controlPort) feeds Join flow.
+- Member 2: Room, RoomMember, JoinRequest, Message entities + RoomService
+            (20-member cap, invite codes) + ChatService (0x03 CHAT_MSG).
+- Member 2: PeerLookup handler (0x06) implemented.
+- Member 5: MainWindow.fxml + AuthView.fxml merged to dev.
+
+-> RESULT: End-to-end Login -> Discover Room -> Join -> Group Chat works!
+-> UNLOCKS: Members 3, 4, and 5 pull `dev` into their branches to wire
+            file transfers, private TLS, and HTTP 8080 tokens.
+
+------------------------------------------------------------------------
+STAGE 3: FILE, PRIVACY & GATEWAY UNLOCKS (MERGE #2 -> dev)
+------------------------------------------------------------------------
+1. Member 3 (on TCP 5000 FrameHandler from Stage 2):
+   - Build: GroupFileService (0x04 FILE_META, 0x05 FILE_CHUNK <= 25 MB, SHA-256)
+   - Build: GroupFileCard UI in GroupChatView
+   -> UNLOCKS: Member 5 can generate HTTP 8080 download links & Saved
+               snapshots for group files.
+
+2. Member 4 (on PEER_LOOKUP 0x06 from Stage 2 + PresenceService from Stage 1):
+   - Build: PrivateChatService + PrivateChatView.fxml (TCP 5001 direct P2P)
+   -> UNLOCKS: Member 5 can save private files into SavedAreaView.
+
+3. Member 5 (on FileRecord from Member 3/4 + TOKEN_REQUEST 0x09 from Member 2):
+   - Build: HttpGatewayServer (raw ServerSocket HTTP/1.1 on 8080)
+   - Build: SavedItemService + SavedAreaView.fxml
+   -> UNLOCKS: Browser download links + permanent local Saved area.
+
+------------------------------------------------------------------------
+STAGE 4: LIFECYCLE & RETENTION UNLOCKS (MERGE #3 -> dev)
+------------------------------------------------------------------------
+1. Member 3:
+   - Build: RetentionCleanupJob (7-day host cleanup)
+   - Build: OwnershipService (0x08 OWNERSHIP_TRANSFER + 7-day history sync)
+   - Build: TransferOwnershipDialog.fxml
+2. Member 2:
+   - Build: MEMBER_CONTROL (0x07) Kick / Leave / Delete Room
+3. Member 1:
+   - Build: PresenceBadge wired into Member List & PrivateChatView
+
+------------------------------------------------------------------------
+STAGE 5: FINAL VERIFICATION & RELEASE (dev -> main)
+------------------------------------------------------------------------
+1. Multi-instance localhost test (ports 5000/5001/5002/8080 vs 5010/5011/5012/8081)
+2. Cross-laptop Wi-Fi/LAN test:
+   - UDP 5002 discovery + 8000 ms offline detection
+   - 25 MB group file transfer + SHA-256 verification
+   - Direct P2P TCP 5001 private encrypted file/chat (host blind)
+   - HTTP 8080 token download in browser
+   - Host pause/resume & ownership transfer with 7-day history migration
+3. Merge dev -> main.
