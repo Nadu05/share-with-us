@@ -1,0 +1,77 @@
+package com.sharewithus.config;
+
+import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.stereotype.Component;
+
+@Component
+@ConfigurationProperties(prefix = "app")
+public class AppProperties {
+
+    private final Ports ports = new Ports();
+    private final Discovery discovery = new Discovery();
+    private final Storage storage = new Storage();
+    private final Files files = new Files();
+    private final Rooms rooms = new Rooms();
+    private final Retention retention = new Retention();
+
+    public Ports getPorts() { return ports; }
+    public Discovery getDiscovery() { return discovery; }
+    public Storage getStorage() { return storage; }
+    public Files getFiles() { return files; }
+    public Rooms getRooms() { return rooms; }
+    public Retention getRetention() { return retention; }
+
+    public static class Ports {
+        private int control = 5000;
+        private int tls = 5001;
+        private int discovery = 5002;
+        private int http = 8080;
+
+        public int getControl() { return control; }
+        public void setControl(int control) { this.control = control; }
+        public int getTls() { return tls; }
+        public void setTls(int tls) { this.tls = tls; }
+        public int getDiscovery() { return discovery; }
+        public void setDiscovery(int discovery) { this.discovery = discovery; }
+        public int getHttp() { return http; }
+        public void setHttp(int http) { this.http = http; }
+    }
+
+    public static class Discovery {
+        private long intervalMs = 2000;
+        private long timeoutMs = 8000;
+
+        public long getIntervalMs() { return intervalMs; }
+        public void setIntervalMs(long intervalMs) { this.intervalMs = intervalMs; }
+        public long getTimeoutMs() { return timeoutMs; }
+        public void setTimeoutMs(long timeoutMs) { this.timeoutMs = timeoutMs; }
+    }
+
+    public static class Storage {
+        private String dir = "./data/files";
+
+        public String getDir() { return dir; }
+        public void setDir(String dir) { this.dir = dir; }
+    }
+
+    public static class Files {
+        private long maxSizeBytes = 26_214_400L; // 25 MB
+
+        public long getMaxSizeBytes() { return maxSizeBytes; }
+        public void setMaxSizeBytes(long maxSizeBytes) { this.maxSizeBytes = maxSizeBytes; }
+    }
+
+    public static class Rooms {
+        private int maxMembers = 20;
+
+        public int getMaxMembers() { return maxMembers; }
+        public void setMaxMembers(int maxMembers) { this.maxMembers = maxMembers; }
+    }
+
+    public static class Retention {
+        private int days = 7;
+
+        public int getDays() { return days; }
+        public void setDays(int days) { this.days = days; }
+    }
+}
