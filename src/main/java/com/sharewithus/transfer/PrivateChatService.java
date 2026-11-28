@@ -4,6 +4,8 @@ import com.sharewithus.config.AppProperties;
 
 import javax.net.ssl.SSLSocket;
 import java.io.IOException;
+import java.nio.file.Path;
+import java.security.GeneralSecurityException;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -346,6 +348,76 @@ public class PrivateChatService {
             throws IOException {
         ConnectionState state = requireState(socket);
         sendAckFrame(state, PrivateFrame.ack(status, message));
+    }
+
+    /**
+     * Encrypts one plaintext file chunk with the caller-supplied session key
+     * and sends it as a {@code DATA_CHUNK} frame (sequence number, fresh IV,
+     * AES-256-GCM ciphertext — the existing wire format already carries all
+     * three fields). Requires an active outbound transfer, exactly like
+     * {@link #sendFrame}.
+     *
+     * <p>This performs encryption only; session-key establishment remains an
+     * unresolved team decision, so callers must supply an already-established
+     * {@link PrivateTransferSession}.</p>
+     */
+    public void sendEncryptedChunk(SSLSocket socket, PrivateTransferSession session,
+                                   int sequenceNumber, byte[] plaintextChunk)
+            throws IOException, GeneralSecurityException {
+        Objects.requireNonNull(session, "PrivateTransferSession must not be null");
+        PrivateTransferSession.EncryptedPayload encrypted = session.encryptChunk(plaintextChunk);
+        sendFrame(socket, PrivateFrame.chunk(sequenceNumber, encrypted.iv(), encrypted.ciphertext()));
+    }
+
+    /**
+     * Decrypts and authenticates an inbound {@code DATA_CHUNK} frame's payload
+     * using the caller-supplied session key. Returns plaintext only after the
+     * GCM tag verifies; tampered ciphertext or a wrong key throw
+     * {@link GeneralSecurityException} and no plaintext is exposed.
+     */
+    public byte[] decryptChunk(PrivateFrame frame, PrivateTransferSession session)
+            throws GeneralSecurityException {
+        Objects.requireNonNull(frame, "frame must not be null");
+        Objects.requireNonNull(session, "PrivateTransferSession must not be null");
+        if (frame.getType() != PrivateFrame.Type.DATA_CHUNK) {
+            throw new IllegalArgumentException("frame must be DATA_CHUNK");
+        }
+        return session.decryptChunk(frame.getIv(), frame.getEncryptedPayload());
+    }
+
+    /**
+     * Sends a whole file as an encrypted private transfer: the caller-built
+     * {@code TRANSFER_INIT} frame first (wire-format decisions stay with the
+     * caller), then every plaintext chunk from {@link PrivateFileTransfer}
+     * encrypted via {@link #sendEncryptedChunk}. Chunk sequence numbers are
+     * assigned in file order; the existing per-socket write serialization and
+     * outbound transfer-state rules apply unchanged.
+     */
+    public void sendEncryptedFile(SSLSocket socket, PrivateTransferSession session,
+                                  PrivateFrame initFrame, Path file)
+            throws IOException, GeneralSecurityException {
+        Objects.requireNonNull(initFrame, "initFrame must not be null");
+        Objects.requireNonNull(file, "file must not be null");
+        if (initFrame.getType() != PrivateFrame.Type.TRANSFER_INIT) {
+            throw new IllegalArgumentException("initFrame must be TRANSFER_INIT");
+        }
+        sendFrame(socket, initFrame);
+        PrivateFileTransfer.forEachChunk(file, PrivateFileTransfer.CHUNK_SIZE_BYTES,
+                (chunk, sequence, length) -> sendEncryptedChunk(socket, session, sequence, chunk));
+    }
+
+    /**
+     * Decrypts an inbound {@code DATA_CHUNK} and feeds the plaintext to the
+     * caller-managed {@link PrivateFileTransfer.Reassembler}, preserving the
+     * existing sequence/size/hash enforcement. The reassembler's lifecycle
+     * (created on TRANSFER_INIT, completed/aborted by the caller) is unchanged.
+     */
+    public void acceptEncryptedChunk(PrivateFrame frame, PrivateTransferSession session,
+                                     PrivateFileTransfer.Reassembler reassembler)
+            throws IOException, GeneralSecurityException {
+        Objects.requireNonNull(reassembler, "reassembler must not be null");
+        byte[] plaintext = decryptChunk(frame, session);
+        reassembler.acceptChunk(frame.getSequenceNumber(), plaintext);
     }
 
     /**

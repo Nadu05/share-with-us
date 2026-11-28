@@ -1,6 +1,7 @@
 package com.sharewithus.transfer;
 
 import com.sharewithus.config.AppProperties;
+import com.sharewithus.crypto.CryptoHelper;
 import com.sharewithus.crypto.TlsKeyStoreManager;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -8,14 +9,16 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import javax.crypto.SecretKey;
+import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocket;
-import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.TrustManagerFactory;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.security.SecureRandom;
 import java.util.List;
@@ -136,6 +139,7 @@ class PrivateChatServiceTest {
         final CountDownLatch openedLatch = new CountDownLatch(1);
         final CountDownLatch closedLatch = new CountDownLatch(1);
         final List<PrivateFrame> inits = new CopyOnWriteArrayList<>();
+        final List<PrivateFrame> chunks = new CopyOnWriteArrayList<>();
         final List<PrivateFrame> acks = new CopyOnWriteArrayList<>();
         final AtomicInteger completeCount = new AtomicInteger();
         final AtomicInteger chunkCount = new AtomicInteger();
@@ -157,6 +161,7 @@ class PrivateChatServiceTest {
         }
         @Override public void onDataChunk(SSLSocket socket, PrivateFrame frame) {
             chunkCount.incrementAndGet();
+            chunks.add(frame);
             chunkLatch.countDown();
         }
         @Override public void onTransferAck(SSLSocket socket, PrivateFrame frame) {
@@ -1007,5 +1012,140 @@ class PrivateChatServiceTest {
         } catch (IOException e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Encrypted chunk integration (PrivateTransferSession + service)
+    // ------------------------------------------------------------------
+
+    @Test
+    @DisplayName("sendEncryptedChunk encrypts on the wire and decryptChunk round-trips plaintext")
+    void encryptedChunk_roundTrip() throws Exception {
+        CryptoHelper crypto = new CryptoHelper();
+        SecretKey key = crypto.generateAesKey();
+        PrivateTransferSession senderSession = new PrivateTransferSession(crypto, key);
+        PrivateTransferSession receiverSession = new PrivateTransferSession(crypto, key);
+
+        PrivateChatService receiver = newService();
+        RecordingListener receiverListener = new RecordingListener();
+        receiver.setListener(receiverListener);
+
+        PrivateChatService sender = newService();
+        SSLSocket socket = sender.connectToPeer("127.0.0.1", receiver.getPort());
+        sender.sendFrame(socket, textInit("alice", 100L));
+
+        byte[] plaintext = "secret chunk bytes".getBytes(StandardCharsets.UTF_8);
+        sender.sendEncryptedChunk(socket, senderSession, 0, plaintext);
+
+        await(receiverListener.initLatch);
+        await(receiverListener.chunkLatch);
+
+        PrivateFrame received = receiverListener.chunks.get(0);
+        // Wire carries a fresh 12-byte IV and ciphertext, not plaintext.
+        assertThat(received.getIv()).hasSize(12);
+        assertThat(received.getEncryptedPayload()).isNotEqualTo(plaintext);
+        assertThat(receiver.decryptChunk(received, receiverSession))
+                .isEqualTo(plaintext);
+    }
+
+    @Test
+    @DisplayName("decryptChunk rejects ciphertext under a wrong session key")
+    void encryptedChunk_wrongKeyRejected() throws Exception {
+        CryptoHelper crypto = new CryptoHelper();
+        PrivateTransferSession senderSession =
+                new PrivateTransferSession(crypto, crypto.generateAesKey());
+        PrivateTransferSession wrongKeySession =
+                new PrivateTransferSession(crypto, crypto.generateAesKey());
+
+        PrivateTransferSession.EncryptedPayload encrypted =
+                senderSession.encryptChunk("data".getBytes(StandardCharsets.UTF_8));
+        PrivateFrame frame = PrivateFrame.chunk(0, encrypted.iv(), encrypted.ciphertext());
+
+        PrivateChatService service = newServiceUnchecked();
+        assertThatThrownBy(() -> service.decryptChunk(frame, wrongKeySession))
+                .isInstanceOf(GeneralSecurityException.class);
+    }
+
+    @Test
+    @DisplayName("decryptChunk rejects tampered ciphertext (GCM auth failure)")
+    void encryptedChunk_tamperedRejected() throws Exception {
+        CryptoHelper crypto = new CryptoHelper();
+        SecretKey key = crypto.generateAesKey();
+        PrivateTransferSession session = new PrivateTransferSession(crypto, key);
+
+        PrivateTransferSession.EncryptedPayload encrypted =
+                session.encryptChunk("data".getBytes(StandardCharsets.UTF_8));
+        byte[] tampered = encrypted.ciphertext().clone();
+        tampered[0] ^= 0x01;
+        PrivateFrame frame = PrivateFrame.chunk(0, encrypted.iv(), tampered);
+
+        PrivateChatService service = newServiceUnchecked();
+        assertThatThrownBy(() -> service.decryptChunk(frame, session))
+                .isInstanceOf(GeneralSecurityException.class);
+    }
+
+    @Test
+    @DisplayName("sendEncryptedFile + acceptEncryptedChunk round-trips a file through Reassembler")
+    void encryptedFile_roundTrip() throws Exception {
+        CryptoHelper crypto = new CryptoHelper();
+        SecretKey key = crypto.generateAesKey();
+        PrivateTransferSession senderSession = new PrivateTransferSession(crypto, key);
+        PrivateTransferSession receiverSession = new PrivateTransferSession(crypto, key);
+
+        byte[] content = new byte[100 * 1024]; // >1 chunk at 48 KB
+        new SecureRandom().nextBytes(content);
+        Path source = tempDir.resolve("payload.bin");
+        java.nio.file.Files.write(source, content);
+        String sha = crypto.computeSha256(content);
+
+        PrivateChatService receiver = newService();
+        RecordingListener receiverListener = new RecordingListener();
+        receiver.setListener(receiverListener);
+
+        PrivateChatService sender = newService();
+        SSLSocket socket = sender.connectToPeer("127.0.0.1", receiver.getPort());
+
+        PrivateFrame init = PrivateFrame.init(PrivateFrame.TransferType.FILE, "alice",
+                "payload.bin", content.length, sha, new byte[]{0x01});
+        sender.sendEncryptedFile(socket, senderSession, init, source);
+
+        await(receiverListener.initLatch);
+        // Wait until all chunks arrived (3 chunks for 100 KB @ 48 KB).
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (receiverListener.chunkCount.get() < 3 && System.nanoTime() < deadline) {
+            Thread.sleep(10);
+        }
+        assertThat(receiverListener.chunkCount.get()).isEqualTo(3);
+
+        // Reassemble: decrypt each captured chunk frame into the reassembler.
+        PrivateFileTransfer.Reassembler reassembler = PrivateFileTransfer.Reassembler.begin(
+                tempDir.resolve("out"), "payload.bin", content.length, sha, 25L * 1024 * 1024);
+        for (PrivateFrame chunkFrame : receiverListener.chunks) {
+            receiver.acceptEncryptedChunk(chunkFrame, receiverSession, reassembler);
+        }
+        Path published = reassembler.complete();
+        assertThat(java.nio.file.Files.readAllBytes(published)).isEqualTo(content);
+        assertThat(crypto.computeSha256(java.nio.file.Files.readAllBytes(published))).isEqualTo(sha);
+    }
+
+    @Test
+    @DisplayName("acceptEncryptedChunk rejects a chunk under a wrong session key")
+    void acceptEncryptedChunk_wrongKeyRejected() throws Exception {
+        CryptoHelper crypto = new CryptoHelper();
+        PrivateTransferSession senderSession =
+                new PrivateTransferSession(crypto, crypto.generateAesKey());
+        PrivateTransferSession wrongKey =
+                new PrivateTransferSession(crypto, crypto.generateAesKey());
+
+        PrivateTransferSession.EncryptedPayload encrypted =
+                senderSession.encryptChunk(new byte[]{1, 2, 3});
+        PrivateFrame frame = PrivateFrame.chunk(0, encrypted.iv(), encrypted.ciphertext());
+
+        PrivateFileTransfer.Reassembler reassembler = PrivateFileTransfer.Reassembler.begin(
+                tempDir, "k.bin", 3L, "0".repeat(64), 25L * 1024 * 1024);
+        PrivateChatService service = newServiceUnchecked();
+        assertThatThrownBy(() -> service.acceptEncryptedChunk(frame, wrongKey, reassembler))
+                .isInstanceOf(GeneralSecurityException.class);
+        reassembler.abort();
     }
 }
