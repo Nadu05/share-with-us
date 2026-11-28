@@ -6,7 +6,6 @@
 <?import javafx.scene.control.ListView?>
 <?import javafx.scene.control.TextField?>
 <?import javafx.scene.control.ToggleButton?>
-<?import javafx.scene.control.ToggleGroup?>
 <?import javafx.scene.layout.HBox?>
 <?import javafx.scene.layout.Priority?>
 <?import javafx.scene.layout.Region?>
@@ -32,17 +31,17 @@
 
     <!-- Metric Cards -->
     <HBox spacing="12">
-        <VBox styleClass="surface-panel" spacing="2" HBox.hgrow="ALWAYS" HBox.hfill="ALWAYS">
+        <VBox styleClass="surface-panel" spacing="2" HBox.hgrow="ALWAYS">
             <padding><Insets top="12" right="14" bottom="12" left="14"/></padding>
             <Label fx:id="savedMessagesCountLabel" text="0" styleClass="heading-xl"/>
             <Label text="Saved messages" styleClass="text-muted"/>
         </VBox>
-        <VBox styleClass="surface-panel" spacing="2" HBox.hgrow="ALWAYS" HBox.hfill="ALWAYS">
+        <VBox styleClass="surface-panel" spacing="2" HBox.hgrow="ALWAYS">
             <padding><Insets top="12" right="14" bottom="12" left="14"/></padding>
             <Label fx:id="savedFilesCountLabel" text="0" styleClass="heading-xl"/>
             <Label text="Saved files" styleClass="text-muted"/>
         </VBox>
-        <VBox styleClass="surface-panel" spacing="2" HBox.hgrow="ALWAYS" HBox.hfill="ALWAYS">
+        <VBox styleClass="surface-panel" spacing="2" HBox.hgrow="ALWAYS">
             <padding><Insets top="12" right="14" bottom="12" left="14"/></padding>
             <Label fx:id="savedStorageLabel" text="0 B" styleClass="heading-xl"/>
             <Label text="Local storage used" styleClass="text-muted"/>
@@ -56,15 +55,11 @@
                    styleClass="input-field"
                    HBox.hgrow="ALWAYS"/>
         <HBox spacing="4" styleClass="segmented-bar">
-            <ToggleGroup fx:id="filterToggleGroup"/>
             <ToggleButton fx:id="allFilterButton" text="All items"
-                          toggleGroup="$filterToggleGroup"
                           styleClass="segmented-tab, segmented-tab-active"/>
             <ToggleButton fx:id="messagesFilterButton" text="Messages"
-                          toggleGroup="$filterToggleGroup"
                           styleClass="segmented-tab"/>
             <ToggleButton fx:id="filesFilterButton" text="Files"
-                          toggleGroup="$filterToggleGroup"
                           styleClass="segmented-tab"/>
         </HBox>
     </HBox>

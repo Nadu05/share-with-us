@@ -151,9 +151,14 @@ public class MainWindowController {
             }
         }
 
-        Parent content = shellViewRegistry.getViewFactory(section)
-                .map(Supplier::get)
-                .orElseGet(() -> buildPlaceholderView(section));
+        Parent content;
+        try {
+            content = shellViewRegistry.getViewFactory(section)
+                    .map(Supplier::get)
+                    .orElseGet(() -> buildPlaceholderView(section));
+        } catch (RuntimeException ex) {
+            content = buildErrorView(section, ex);
+        }
 
         centerContentPane.getChildren().setAll(content);
     }
@@ -168,6 +173,30 @@ public class MainWindowController {
             rightPanelContainer.setVisible(true);
             rightPanelContainer.setManaged(true);
         }
+    }
+
+    private Parent buildErrorView(ShellSection section, RuntimeException cause) {
+        VBox card = new VBox(10);
+        card.setAlignment(Pos.CENTER);
+        card.setMaxWidth(460);
+        card.setMaxHeight(220);
+        card.getStyleClass().add("surface-panel");
+        card.setStyle("-fx-padding: 28;");
+
+        Label badge = new Label("VIEW LOAD ERROR");
+        badge.getStyleClass().addAll("pill-badge", "error-label");
+
+        Label title = new Label(section.getTitle());
+        title.getStyleClass().add("heading-lg");
+
+        Label detail = new Label("Failed to load this view: "
+                + (cause.getMessage() != null ? cause.getMessage() : cause.getClass().getSimpleName()));
+        detail.getStyleClass().add("text-muted");
+        detail.setWrapText(true);
+        detail.setAlignment(Pos.CENTER);
+
+        card.getChildren().addAll(badge, title, detail);
+        return card;
     }
 
     private Parent buildPlaceholderView(ShellSection section) {
