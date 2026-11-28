@@ -72,6 +72,7 @@ public class PrivateChatController implements Initializable {
     private final ObjectProvider<SessionProvider> sessionProvider;
     private final ObjectProvider<PresenceService> presenceProvider;
     private final ObjectProvider<PeerLookupGateway> lookupProvider;
+    private final ObjectProvider<PrivateChatRecipientSelection> recipientSelectionProvider;
     private volatile int lookupGeneration;
     private volatile PrivateChatService service;
     private volatile PrivateChatService.Listener installedListener;
@@ -83,11 +84,13 @@ public class PrivateChatController implements Initializable {
     public PrivateChatController(ObjectProvider<PrivateChatService> serviceProvider,
                                  ObjectProvider<SessionProvider> sessionProvider,
                                  ObjectProvider<PresenceService> presenceProvider,
-                                 ObjectProvider<PeerLookupGateway> lookupProvider) {
+                                 ObjectProvider<PeerLookupGateway> lookupProvider,
+                                 ObjectProvider<PrivateChatRecipientSelection> recipientSelectionProvider) {
         this.serviceProvider = serviceProvider;
         this.sessionProvider = sessionProvider;
         this.presenceProvider = presenceProvider;
         this.lookupProvider = lookupProvider;
+        this.recipientSelectionProvider = recipientSelectionProvider;
     }
 
     @FXML
@@ -167,6 +170,16 @@ public class PrivateChatController implements Initializable {
         sendP2PButton.setTooltip(new javafx.scene.control.Tooltip(
                 "Sending is disabled: the session-key exchange and private "
                         + "message protocol are pending team-leader approval."));
+
+        // Consume any pending recipient selection staged by the member-list
+        // integration before this view was opened.
+        PrivateChatRecipientSelection.Selection pending =
+                recipientSelectionProvider.getIfAvailable() != null
+                        ? recipientSelectionProvider.getIfAvailable().consume()
+                        : null;
+        if (pending != null && pending.userId() != null) {
+            setRecipient(pending.userId(), pending.displayName());
+        }
 
         // Display the authenticated local identity when Member 5's session is
         // available; absence of a session is shown honestly, never faked.

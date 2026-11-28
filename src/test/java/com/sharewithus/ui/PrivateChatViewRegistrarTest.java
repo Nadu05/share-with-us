@@ -53,6 +53,7 @@ class PrivateChatViewRegistrarTest {
     }
 
     private StubPresenceService presenceStub;
+    private PrivateChatRecipientSelection recipientSelection;
 
     /** Minimal ShellHost capturing the registered view factory. */
     private static final class FakeShellHost implements ShellHost {
@@ -94,6 +95,8 @@ class PrivateChatViewRegistrarTest {
                 });
         presenceStub = new StubPresenceService(props);
         ctx.getBeanFactory().registerSingleton("presenceService", presenceStub);
+        recipientSelection = new PrivateChatRecipientSelection();
+        ctx.getBeanFactory().registerSingleton("privateChatRecipientSelection", recipientSelection);
         ctx.refresh();
         return ctx;
     }
@@ -296,6 +299,44 @@ class PrivateChatViewRegistrarTest {
 
             // Dispose removes the presence listener; service untouched.
             controller.dispose();
+        }
+    }
+
+    @Test
+    @DisplayName("pending recipient selection is consumed once on view load")
+    void pendingSelection_consumedOnLoad() throws Exception {
+        FakeShellHost host = new FakeShellHost();
+        try (AnnotationConfigApplicationContext ctx = minimalContext()) {
+            new PrivateChatViewRegistrar(host, ctx);
+            Supplier<Parent> factory = host.views.get(ShellSection.DIRECT_CHATS);
+
+            // Member 5/2 selection code stages the recipient, then navigates.
+            recipientSelection.set("peer-9", "Carol");
+
+            AtomicReference<Object> ctrlRef = new AtomicReference<>();
+            onFxThread(() -> {
+                try {
+                    javafx.fxml.FXMLLoader loader = new javafx.fxml.FXMLLoader(
+                            getClass().getResource("/fxml/PrivateChatView.fxml"));
+                    loader.setControllerFactory(ctx::getBean);
+                    loader.load();
+                    ctrlRef.set(loader.getController());
+                } catch (java.io.IOException e) {
+                    throw new IllegalStateException(e);
+                }
+                return null;
+            });
+            PrivateChatController controller = (PrivateChatController) ctrlRef.get();
+
+            java.lang.reflect.Field nameField =
+                    PrivateChatController.class.getDeclaredField("peerNameLabel");
+            nameField.setAccessible(true);
+            javafx.scene.control.Label nameLabel =
+                    (javafx.scene.control.Label) nameField.get(controller);
+            assertThat(nameLabel.getText()).isEqualTo("Carol");
+
+            // Consumed: a second load without a new selection shows default.
+            assertThat(recipientSelection.consume()).isNull();
         }
     }
 }
