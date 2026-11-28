@@ -174,11 +174,64 @@ public class TlsKeyStoreManager {
             pass = System.getProperty(SYS_PROP_KEYSTORE_PASSWORD);
         }
         if (pass == null || pass.isBlank()) {
+            // Fallback for local runs without env configuration: a password
+            // file is created alongside a NEW keystore (never for an existing
+            // one, which would be unrecoverable). Env/sysprop still win.
+            char[] fromFile = resolvePasswordFile();
+            if (fromFile != null) {
+                return fromFile;
+            }
             throw new GeneralSecurityException(
-                    "Keystore password is not configured. Please set the " + ENV_KEYSTORE_PASSWORD + " environment variable."
-            );
+                    "Keystore password is not configured. Please set the " + ENV_KEYSTORE_PASSWORD
+                            + " environment variable or " + SYS_PROP_KEYSTORE_PASSWORD
+                            + " system property.");
         }
         return pass.toCharArray();
+    }
+
+    /** Sibling file holding the auto-generated keystore password, if any. */
+    private Path passwordFilePath() {
+        return keystorePath.resolveSibling(keystorePath.getFileName() + ".pwd");
+    }
+
+    /**
+     * Reads an existing password file, or — only when no keystore exists yet —
+     * generates a random password, persists it owner-only, and returns it.
+     * Returns {@code null} when the keystore already exists and no password
+     * is configured anywhere (unsafe to guess; caller must fail).
+     */
+    private char[] resolvePasswordFile() throws GeneralSecurityException {
+        Path pwdFile = passwordFilePath();
+        try {
+            if (Files.exists(pwdFile)) {
+                String stored = Files.readString(pwdFile).trim();
+                if (!stored.isEmpty()) {
+                    return stored.toCharArray();
+                }
+            }
+            if (Files.exists(keystorePath)) {
+                return null; // existing keystore, no configured password: fail safely
+            }
+            byte[] random = new byte[24];
+            SECURE_RANDOM.nextBytes(random);
+            String generated = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(random);
+            Path parent = pwdFile.getParent();
+            if (parent != null) {
+                Files.createDirectories(parent);
+            }
+            Files.writeString(pwdFile, generated);
+            try {
+                Files.setPosixFilePermissions(pwdFile,
+                        java.util.Set.of(
+                                java.nio.file.attribute.PosixFilePermission.OWNER_READ,
+                                java.nio.file.attribute.PosixFilePermission.OWNER_WRITE));
+            } catch (UnsupportedOperationException | IOException ignored) {
+                // Non-POSIX filesystem: default ACLs apply.
+            }
+            return generated.toCharArray();
+        } catch (IOException e) {
+            throw new GeneralSecurityException("Failed to resolve keystore password file", e);
+        }
     }
 
     /**

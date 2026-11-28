@@ -247,20 +247,34 @@ class TlsKeyStoreManagerTest {
     // -------------------------------------------------------------------------
 
     @Test
-    @DisplayName("generateKeyStore should fail with GeneralSecurityException when no password is configured")
-    void generateKeyStore_failsWhenPasswordNotConfigured() {
-        // Provide an env resolver that returns null for all variables, and no system property
+    @DisplayName("generateKeyStore auto-provisions a password file when none is configured")
+    void generateKeyStore_autoProvisionsPasswordFile() throws GeneralSecurityException, IOException {
+        // No env vars, no sysprop, no explicit password, keystore absent:
+        // a random password is generated, persisted to <keystore>.pwd, and used.
         System.clearProperty(TlsKeyStoreManager.SYS_PROP_KEYSTORE_PASSWORD);
         TlsKeyStoreManager manager = new TlsKeyStoreManager(
                 keystorePath,
                 TlsKeyStoreManager.DEFAULT_ALIAS,
-                varName -> null,  // no env variable
-                null              // no explicit password
+                varName -> null,
+                null
         );
 
-        assertThatThrownBy(manager::generateKeyStore)
-                .isInstanceOf(GeneralSecurityException.class)
-                .hasMessageContaining("Keystore password is not configured");
+        manager.generateKeyStore();
+
+        Path pwdFile = keystorePath.resolveSibling(keystorePath.getFileName() + ".pwd");
+        assertThat(Files.exists(keystorePath)).isTrue();
+        assertThat(Files.exists(pwdFile)).isTrue();
+        assertThat(Files.readString(pwdFile).trim()).isNotBlank();
+
+        // A fresh manager with no configured password can now load the keystore
+        // via the persisted password file.
+        TlsKeyStoreManager reloader = new TlsKeyStoreManager(
+                keystorePath,
+                TlsKeyStoreManager.DEFAULT_ALIAS,
+                varName -> null,
+                null
+        );
+        assertThat(reloader.loadKeyStore()).isNotNull();
     }
 
     @Test
