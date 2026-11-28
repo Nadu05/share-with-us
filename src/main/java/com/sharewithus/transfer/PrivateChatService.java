@@ -421,6 +421,85 @@ public class PrivateChatService {
     }
 
     /**
+     * Completes an inbound file transfer: verifies SHA-256 and publishes via
+     * {@link PrivateFileTransfer.Reassembler#complete()}, then sends the
+     * matching {@code TRANSFER_ACK} — {@code SUCCESS} only after verified
+     * publication; {@code FAILED_CHECKSUM} on digest mismatch;
+     * {@code FAILED_SECURITY} on other verification failures. On any failure
+     * the reassembler is aborted (temp file removed) and no success is
+     * reported. Returns the published path, or {@code null} on failure.
+     */
+    public Path completeInboundFile(SSLSocket socket,
+                                    PrivateFileTransfer.Reassembler reassembler)
+            throws IOException {
+        try {
+            Path published = reassembler.complete();
+            sendTransferAck(socket, PrivateFrame.AckStatus.SUCCESS, "SHA-256 verified");
+            return published;
+        } catch (GeneralSecurityException e) {
+            reassembler.abort();
+            sendFailureAck(socket, isChecksumFailure(e)
+                    ? PrivateFrame.AckStatus.FAILED_CHECKSUM
+                    : PrivateFrame.AckStatus.FAILED_SECURITY);
+            return null;
+        } catch (IOException | RuntimeException e) {
+            reassembler.abort();
+            sendFailureAckQuietly(socket);
+            throw e;
+        }
+    }
+
+    private static boolean isChecksumFailure(GeneralSecurityException e) {
+        String m = e.getMessage();
+        return m != null && m.toLowerCase(java.util.Locale.ROOT).contains("sha-256");
+    }
+
+    private void sendFailureAck(SSLSocket socket, PrivateFrame.AckStatus status) throws IOException {
+        sendTransferAck(socket, status, "transfer failed");
+    }
+
+    private void sendFailureAckQuietly(SSLSocket socket) {
+        try {
+            sendTransferAck(socket, PrivateFrame.AckStatus.FAILED_SECURITY, "transfer failed");
+        } catch (IOException ignored) {
+            // Socket may already be gone; the transfer still fails locally.
+        }
+    }
+
+    /**
+     * Sends one encrypted private text message: a {@code TRANSFER_INIT} frame
+     * of type {@code TEXT} followed by a single encrypted {@code DATA_CHUNK}
+     * carrying the AES-GCM ciphertext of the UTF-8 text. Uses the existing
+     * frame model — no new wire fields. {@code encryptedSessionKey} is the
+     * caller-supplied value required by the frame format (its semantics are
+     * an unresolved team decision).
+     */
+    public void sendEncryptedText(SSLSocket socket, PrivateTransferSession session,
+                                  String senderId, String text, byte[] encryptedSessionKey)
+            throws IOException, GeneralSecurityException {
+        Objects.requireNonNull(text, "text must not be null");
+        byte[] plaintext = text.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        // sha256Hex is meaningless for TEXT but the codec requires a valid
+        // 64-char hex field; all-zero placeholder matches test convention.
+        PrivateFrame init = PrivateFrame.init(PrivateFrame.TransferType.TEXT, senderId,
+                null, plaintext.length, "0".repeat(64), encryptedSessionKey);
+        sendFrame(socket, init);
+        sendEncryptedChunk(socket, session, 0, plaintext);
+    }
+
+    /**
+     * Decrypts an inbound {@code DATA_CHUNK} belonging to a TEXT transfer
+     * and returns the plaintext string. GCM authentication is verified before
+     * plaintext is released; tampering or a wrong key throws
+     * {@link GeneralSecurityException}.
+     */
+    public String decryptTextChunk(PrivateFrame frame, PrivateTransferSession session)
+            throws GeneralSecurityException {
+        byte[] plaintext = decryptChunk(frame, session);
+        return new String(plaintext, java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    /**
      * Shared serialized path for outbound ACK frames: writes the frame and
      * concludes any received inbound transfer atomically under
      * {@code writeLock -> synchronized(state)}. If the write fails, inbound

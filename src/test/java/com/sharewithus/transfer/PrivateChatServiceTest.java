@@ -1148,4 +1148,122 @@ class PrivateChatServiceTest {
                 .isInstanceOf(GeneralSecurityException.class);
         reassembler.abort();
     }
+
+    // ------------------------------------------------------------------
+    // Encrypted text + verified-ACK integration
+    // ------------------------------------------------------------------
+
+    @Test
+    @DisplayName("sendEncryptedText + decryptTextChunk round-trips over loopback TLS")
+    void encryptedText_roundTrip() throws Exception {
+        CryptoHelper crypto = new CryptoHelper();
+        SecretKey key = crypto.generateAesKey();
+        PrivateTransferSession senderSession = new PrivateTransferSession(crypto, key);
+        PrivateTransferSession receiverSession = new PrivateTransferSession(crypto, key);
+
+        PrivateChatService receiver = newService();
+        RecordingListener receiverListener = new RecordingListener();
+        receiver.setListener(receiverListener);
+
+        PrivateChatService sender = newService();
+        SSLSocket socket = sender.connectToPeer("127.0.0.1", receiver.getPort());
+        sender.sendEncryptedText(socket, senderSession, "alice", "hello private", new byte[]{0x01});
+
+        await(receiverListener.initLatch);
+        await(receiverListener.chunkLatch);
+        PrivateFrame chunk = receiverListener.chunks.get(0);
+        assertThat(chunk.getIv()).hasSize(12);
+        assertThat(receiver.decryptTextChunk(chunk, receiverSession))
+                .isEqualTo("hello private");
+    }
+
+    @Test
+    @DisplayName("completeInboundFile sends SUCCESS ACK only after verified publication")
+    void completeInboundFile_successAck() throws Exception {
+        CryptoHelper crypto = new CryptoHelper();
+        SecretKey key = crypto.generateAesKey();
+        PrivateTransferSession senderSession = new PrivateTransferSession(crypto, key);
+        PrivateTransferSession receiverSession = new PrivateTransferSession(crypto, key);
+
+        byte[] content = "verified file body".getBytes(StandardCharsets.UTF_8);
+        String sha = crypto.computeSha256(content);
+        Path source = tempDir.resolve("ack-me.txt");
+        java.nio.file.Files.write(source, content);
+
+        PrivateChatService receiver = newService();
+        RecordingListener receiverListener = new RecordingListener();
+        receiver.setListener(receiverListener);
+
+        PrivateChatService sender = newService();
+        RecordingListener senderListener = new RecordingListener();
+        sender.setListener(senderListener);
+
+        SSLSocket socket = sender.connectToPeer("127.0.0.1", receiver.getPort());
+        PrivateFrame init = PrivateFrame.init(PrivateFrame.TransferType.FILE, "alice",
+                "ack-me.txt", content.length, sha, new byte[]{0x01});
+        sender.sendEncryptedFile(socket, senderSession, init, source);
+
+        await(receiverListener.initLatch);
+        await(receiverListener.chunkLatch);
+        SSLSocket inbound = receiverListener.lastSocket.get();
+
+        PrivateFileTransfer.Reassembler reassembler = PrivateFileTransfer.Reassembler.begin(
+                tempDir.resolve("ack-out"), "ack-me.txt", content.length, sha,
+                25L * 1024 * 1024);
+        for (PrivateFrame f : receiverListener.chunks) {
+            receiver.acceptEncryptedChunk(f, receiverSession, reassembler);
+        }
+        Path published = receiver.completeInboundFile(inbound, reassembler);
+        assertThat(published).isNotNull();
+        assertThat(java.nio.file.Files.readAllBytes(published)).isEqualTo(content);
+
+        // Sender receives the SUCCESS ACK and completes its outbound transfer.
+        await(senderListener.ackLatch);
+        await(senderListener.completeLatch);
+        assertThat(senderListener.completeCount.get()).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("completeInboundFile sends FAILED_CHECKSUM ACK on hash mismatch")
+    void completeInboundFile_checksumFailureAck() throws Exception {
+        CryptoHelper crypto = new CryptoHelper();
+        SecretKey key = crypto.generateAesKey();
+        PrivateTransferSession senderSession = new PrivateTransferSession(crypto, key);
+        PrivateTransferSession receiverSession = new PrivateTransferSession(crypto, key);
+
+        byte[] content = "real content".getBytes(StandardCharsets.UTF_8);
+        Path source = tempDir.resolve("bad-ack.bin");
+        java.nio.file.Files.write(source, content);
+        String wrongSha = crypto.computeSha256("different".getBytes(StandardCharsets.UTF_8));
+
+        PrivateChatService receiver = newService();
+        RecordingListener receiverListener = new RecordingListener();
+        receiver.setListener(receiverListener);
+
+        PrivateChatService sender = newService();
+        RecordingListener senderListener = new RecordingListener();
+        sender.setListener(senderListener);
+
+        SSLSocket socket = sender.connectToPeer("127.0.0.1", receiver.getPort());
+        // INIT declares a hash that does not match the actual content.
+        PrivateFrame init = PrivateFrame.init(PrivateFrame.TransferType.FILE, "alice",
+                "bad-ack.bin", content.length, wrongSha, new byte[]{0x01});
+        sender.sendEncryptedFile(socket, senderSession, init, source);
+
+        await(receiverListener.initLatch);
+        await(receiverListener.chunkLatch);
+        SSLSocket inbound = receiverListener.lastSocket.get();
+
+        PrivateFileTransfer.Reassembler reassembler = PrivateFileTransfer.Reassembler.begin(
+                tempDir.resolve("bad-out"), "bad-ack.bin", content.length, wrongSha,
+                25L * 1024 * 1024);
+        for (PrivateFrame f : receiverListener.chunks) {
+            receiver.acceptEncryptedChunk(f, receiverSession, reassembler);
+        }
+        assertThat(receiver.completeInboundFile(inbound, reassembler)).isNull();
+
+        await(senderListener.ackLatch);
+        assertThat(senderListener.acks.get(0).getStatus())
+                .isEqualTo(PrivateFrame.AckStatus.FAILED_CHECKSUM);
+    }
 }
