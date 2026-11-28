@@ -73,6 +73,12 @@ public class PrivateChatController implements Initializable {
     private Label sha256StatusLabel;
 
     @FXML
+    private Label peerEndpointLabel;
+
+    @FXML
+    private Label emptyStateLabel;
+
+    @FXML
     private ScrollPane messagesScrollPane;
 
     @FXML
@@ -82,7 +88,7 @@ public class PrivateChatController implements Initializable {
     private TextArea messageInput;
 
     @FXML
-    private Button sendButton;
+    private Button sendP2PButton;
 
     @FXML
     private Button attachFileButton;
@@ -121,8 +127,8 @@ public class PrivateChatController implements Initializable {
         // Sending is unavailable until the team defines the session-key
         // exchange and private message protocol. handleSend remains for
         // local echo only and is not reachable while the button is disabled.
-        sendButton.setDisable(true);
-        sendButton.setTooltip(new javafx.scene.control.Tooltip(
+        sendP2PButton.setDisable(true);
+        sendP2PButton.setTooltip(new javafx.scene.control.Tooltip(
                 "Sending is disabled: the session-key exchange and private "
                         + "message protocol are pending team-leader approval."));
     }
@@ -207,7 +213,7 @@ public class PrivateChatController implements Initializable {
     private void handleSend() {
         // The Enter-key filter can invoke this even while the Send button is
         // disabled; never echo locally while sending is unavailable.
-        if (sendButton.isDisabled()) {
+        if (sendP2PButton.isDisabled()) {
             return;
         }
         String text = messageInput.getText();
@@ -266,9 +272,12 @@ public class PrivateChatController implements Initializable {
         svc.setListener(new PrivateChatService.Listener() {
             @Override public void onConnectionOpened(SSLSocket socket) {
                 String endpoint = socket.getInetAddress().getHostAddress() + ":" + socket.getPort();
-                runOnFxThread(() -> setConnectionStatus(
-                        "Connected to " + endpoint
-                                + " — TLS channel open; peer identity NOT verified"));
+                runOnFxThread(() -> {
+                    peerEndpointLabel.setText("Peer: " + endpoint);
+                    setConnectionStatus(
+                            "Connected to " + endpoint
+                                    + " — TLS channel open; peer identity NOT verified");
+                });
             }
 
             @Override public void onConnectionClosed(SSLSocket socket) {
@@ -364,16 +373,16 @@ public class PrivateChatController implements Initializable {
         bubble.setWrapText(true);
         bubble.setMaxWidth(480);
         if (isLocal) {
-            bubble.setStyle("-fx-padding: 8 14; -fx-background-color: #673ab7;"
-                    + " -fx-text-fill: white; -fx-background-radius: 12;");
+            bubble.setStyle("-fx-padding: 8 14; -fx-background-color: #3B82F6;"
+                    + " -fx-text-fill: #F8FAFC; -fx-background-radius: 10;");
         } else {
-            bubble.setStyle("-fx-padding: 8 14; -fx-background-color: #ffffff;"
-                    + " -fx-text-fill: #212121; -fx-border-color: #e0d7f0;"
-                    + " -fx-border-width: 1; -fx-border-radius: 12;");
+            bubble.setStyle("-fx-padding: 8 14; -fx-background-color: #1E293B;"
+                    + " -fx-text-fill: #F8FAFC; -fx-border-color: #334155;"
+                    + " -fx-border-width: 1; -fx-border-radius: 10;");
         }
 
         Label meta = new Label((isLocal ? "You" : "Peer") + " · " + timestamp);
-        meta.setStyle("-fx-font-size: 10px; -fx-text-fill: #9e9e9e;");
+        meta.setStyle("-fx-font-size: 11px; -fx-text-fill: #64748B;");
 
         VBox bubbleBox = new VBox(2, bubble, meta);
         bubbleBox.setAlignment(isLocal ? Pos.CENTER_RIGHT : Pos.CENTER_LEFT);
@@ -385,6 +394,10 @@ public class PrivateChatController implements Initializable {
         row.setAlignment(isLocal ? Pos.CENTER_RIGHT : Pos.CENTER_LEFT);
         HBox.setHgrow(row, Priority.ALWAYS);
 
+        if (emptyStateLabel != null && emptyStateLabel.isVisible()) {
+            emptyStateLabel.setVisible(false);
+            emptyStateLabel.setManaged(false);
+        }
         messagesContainer.getChildren().add(row);
         scrollToBottom();
     }
