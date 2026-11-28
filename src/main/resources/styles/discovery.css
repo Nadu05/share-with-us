@@ -1,0 +1,132 @@
+/* Member 1 – LAN Discovery View Styles (complements Member 5's theme.css) */
+
+.discovery-root {
+    -fx-background-color: transparent;
+}
+
+.discovery-scroll {
+    -fx-background-color: transparent;
+    -fx-background: transparent;
+    -fx-border-width: 0;
+}
+
+.discovery-scroll > .viewport {
+    -fx-background-color: transparent;
+}
+
+.stat-card {
+    -fx-background-color: #1E293B;
+    -fx-border-color: #334155;
+    -fx-border-width: 1px;
+    -fx-background-radius: 10px;
+    -fx-border-radius: 10px;
+    -fx-padding: 14px 18px;
+}
+
+.stat-value {
+    -fx-font-size: 24px;
+    -fx-font-weight: bold;
+    -fx-text-fill: #F8FAFC;
+}
+
+.room-card {
+    -fx-background-color: #1E293B;
+    -fx-border-color: #334155;
+    -fx-border-width: 1px;
+    -fx-background-radius: 10px;
+    -fx-border-radius: 10px;
+    -fx-padding: 16px;
+}
+
+.room-card:hover {
+    -fx-border-color: #475569;
+}
+
+.pill-offline {
+    -fx-background-color: rgba(100, 116, 139, 0.18);
+    -fx-border-color: rgba(100, 116, 139, 0.45);
+    -fx-border-width: 1px;
+    -fx-background-radius: 999px;
+    -fx-border-radius: 999px;
+    -fx-padding: 3px 9px;
+    -fx-text-fill: #94A3B8;
+    -fx-font-size: 10px;
+    -fx-font-weight: bold;
+}
+
+.pill-online-sm {
+    -fx-background-color: rgba(34, 197, 94, 0.15);
+    -fx-border-color: rgba(34, 197, 94, 0.45);
+    -fx-border-width: 1px;
+    -fx-background-radius: 999px;
+    -fx-border-radius: 999px;
+    -fx-padding: 3px 9px;
+    -fx-text-fill: #22C55E;
+    -fx-font-size: 10px;
+    -fx-font-weight: bold;
+}
+
+.presence-label-online {
+    -fx-text-fill: #22C55E;
+    -fx-font-size: 11px;
+    -fx-font-weight: bold;
+}
+
+.presence-label-offline {
+    -fx-text-fill: #94A3B8;
+    -fx-font-size: 11px;
+    -fx-font-weight: bold;
+}
+
+.filter-pill {
+    -fx-background-color: transparent;
+    -fx-border-color: #334155;
+    -fx-border-width: 1px;
+    -fx-background-radius: 6px;
+    -fx-border-radius: 6px;
+    -fx-text-fill: #CBD5E1;
+    -fx-font-weight: bold;
+    -fx-padding: 7px 14px;
+    -fx-cursor: hand;
+}
+
+.filter-pill:hover {
+    -fx-background-color: #334155;
+}
+
+.filter-pill-active {
+    -fx-background-color: #3B82F6;
+    -fx-border-color: #3B82F6;
+    -fx-border-width: 1px;
+    -fx-background-radius: 6px;
+    -fx-border-radius: 6px;
+    -fx-text-fill: #FFFFFF;
+    -fx-font-weight: bold;
+    -fx-padding: 7px 14px;
+    -fx-cursor: hand;
+}
+
+.invite-code-box {
+    -fx-background-color: #0F172A;
+    -fx-border-color: #334155;
+    -fx-border-width: 1px;
+    -fx-background-radius: 6px;
+    -fx-border-radius: 6px;
+    -fx-padding: 10px 12px;
+    -fx-text-fill: #93C5FD;
+    -fx-font-family: "JetBrains Mono", "Consolas", monospace;
+    -fx-font-size: 12px;
+    -fx-font-weight: bold;
+}
+
+.room-tag-public {
+    -fx-text-fill: #60A5FA;
+    -fx-font-size: 11px;
+    -fx-font-weight: bold;
+}
+
+.room-tag-full {
+    -fx-text-fill: #F59E0B;
+    -fx-font-size: 11px;
+    -fx-font-weight: bold;
+}
