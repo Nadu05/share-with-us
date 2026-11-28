@@ -4,6 +4,8 @@ import com.sharewithus.common.SessionProvider;
 import com.sharewithus.common.UserSession;
 import com.sharewithus.discovery.PresenceService;
 import com.sharewithus.discovery.model.PeerStatus;
+import com.sharewithus.transfer.PeerEndpoint;
+import com.sharewithus.transfer.PeerLookupGateway;
 import com.sharewithus.transfer.PrivateChatService;
 import com.sharewithus.transfer.PrivateFrame;
 import javafx.application.Platform;
@@ -69,6 +71,8 @@ public class PrivateChatController implements Initializable {
     private final ObjectProvider<PrivateChatService> serviceProvider;
     private final ObjectProvider<SessionProvider> sessionProvider;
     private final ObjectProvider<PresenceService> presenceProvider;
+    private final ObjectProvider<PeerLookupGateway> lookupProvider;
+    private volatile int lookupGeneration;
     private volatile PrivateChatService service;
     private volatile PrivateChatService.Listener installedListener;
     private volatile boolean listenerRegistered = false;
@@ -78,10 +82,12 @@ public class PrivateChatController implements Initializable {
 
     public PrivateChatController(ObjectProvider<PrivateChatService> serviceProvider,
                                  ObjectProvider<SessionProvider> sessionProvider,
-                                 ObjectProvider<PresenceService> presenceProvider) {
+                                 ObjectProvider<PresenceService> presenceProvider,
+                                 ObjectProvider<PeerLookupGateway> lookupProvider) {
         this.serviceProvider = serviceProvider;
         this.sessionProvider = sessionProvider;
         this.presenceProvider = presenceProvider;
+        this.lookupProvider = lookupProvider;
     }
 
     @FXML
@@ -179,6 +185,7 @@ public class PrivateChatController implements Initializable {
      */
     public void setRecipient(String userId, String displayName) {
         recipientUserId = (userId == null || userId.isBlank()) ? null : userId.trim();
+        lookupGeneration++; // invalidate any in-flight lookup for a previous recipient
         runOnFxThread(() -> {
             peerNameLabel.setText(displayName != null && !displayName.isBlank()
                     ? displayName : (recipientUserId != null ? recipientUserId : "Private Conversation"));
@@ -274,6 +281,15 @@ public class PrivateChatController implements Initializable {
 
     @FXML
     private void handleConnect() {
+        // Preferred path: a real PeerLookupGateway bean (Member 2 PEER_LOOKUP)
+        // plus a selected recipient. Falls back to manual host/port entry.
+        PeerLookupGateway gateway = lookupProvider.getIfAvailable();
+        String recipient = recipientUserId;
+        if (gateway != null && recipient != null) {
+            lookupAndConnect(gateway, recipient);
+            return;
+        }
+
         String host = hostField.getText() == null ? "" : hostField.getText().trim();
         String portText = portField.getText() == null ? "" : portField.getText().trim();
 
@@ -311,6 +327,74 @@ public class PrivateChatController implements Initializable {
                 });
             }
         }, "PrivateChat-ManualConnect").start();
+    }
+
+    /**
+     * PEER_LOOKUP path (Member 2 contract pending): resolves the selected
+     * recipient's endpoint through {@link PeerLookupGateway}, validates it,
+     * then opens a direct TLS connection. Stale responses are discarded via
+     * {@link #lookupGeneration} when the recipient changes mid-flight.
+     */
+    private void lookupAndConnect(PeerLookupGateway gateway, String recipient) {
+        int generation = ++lookupGeneration;
+        runOnFxThread(() -> setConnectionStatus("Looking up " + recipient + "…"));
+        try {
+            gateway.lookup(recipient).whenComplete((endpoint, error) -> {
+                if (generation != lookupGeneration || !recipient.equals(recipientUserId)) {
+                    return; // stale: recipient changed while lookup was in flight
+                }
+                if (error != null) {
+                    runOnFxThread(() -> {
+                        setConnectionStatus("Lookup failed");
+                        showAlert("Recipient lookup failed",
+                                "Could not resolve " + recipient + ": " + safeMessage(error));
+                    });
+                    return;
+                }
+                if (endpoint == null || !endpoint.isPlausible()) {
+                    runOnFxThread(() -> {
+                        setConnectionStatus("Lookup failed");
+                        showAlert("Invalid lookup result",
+                                "The lookup returned no usable endpoint for " + recipient + ".");
+                    });
+                    return;
+                }
+                runOnFxThread(() -> {
+                    hostField.setText(endpoint.host());
+                    portField.setText(String.valueOf(endpoint.tlsPort()));
+                    setConnectionStatus("Endpoint found: " + endpoint.host()
+                            + ":" + endpoint.tlsPort() + " — connecting…");
+                });
+                connectToEndpoint(endpoint.host(), endpoint.tlsPort());
+            });
+        } catch (RuntimeException e) {
+            runOnFxThread(() -> {
+                setConnectionStatus("Lookup failed");
+                showAlert("Recipient lookup failed", safeMessage(e));
+            });
+        }
+    }
+
+    private void connectToEndpoint(String host, int port) {
+        new Thread(() -> {
+            try {
+                PrivateChatService svc = ensureService();
+                if (!svc.isRunning()) {
+                    svc.start();
+                }
+                svc.connectToPeer(host, port);
+                runOnFxThread(() -> setConnectionStatus(
+                        "TLS channel open to " + host + ":" + port
+                                + " — peer identity NOT verified (trust policy pending)"));
+            } catch (Exception e) {
+                runOnFxThread(() -> {
+                    setConnectionStatus("Connection failed");
+                    showAlert("Connection failed",
+                            "Could not establish a TLS connection to " + host + ":" + port
+                                    + ".\n" + safeMessage(e));
+                });
+            }
+        }, "PrivateChat-PeerConnect").start();
     }
 
     // ------------------------------------------------------------------
@@ -558,7 +642,7 @@ public class PrivateChatController implements Initializable {
         alert.showAndWait();
     }
 
-    private static String safeMessage(Exception e) {
+    private static String safeMessage(Throwable e) {
         String msg = e.getMessage();
         return (msg == null || msg.isBlank()) ? e.getClass().getSimpleName() : msg;
     }

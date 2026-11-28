@@ -66,3 +66,9 @@ Owns **private text messages and private file transfers (up to 25 MB)** sent **d
 
 ### Running Member 4 tests independently
 `mvn test -Dtest='PrivateChatServiceTest,PrivateFileTransferTest,PrivateTransferSessionTest,PrivateTlsPeerTest,PrivateFrameCodecTest,PrivateFrameTest,CryptoHelperTest,TlsKeyStoreManagerTest,PrivateChatConfigTest,PrivateChatViewRegistrarTest'`
+
+### PEER_LOOKUP integration boundary (added)
+- Member 2 audit (branch `origin/member-2/nio-chat`, commit `51cd3ed`): only Stage 1 exists — `FrameCodec`, `FrameHandler`, `NioControlClient`, `NioControlServer`, `PeerSession`. **No PEER_LOOKUP (`0x06`) handler, no `PEER_INFO` response type, no lookup API.** Member 2 work is not on this branch.
+- Member 4 boundary created: `com.sharewithus.transfer.PeerLookupGateway` (`CompletableFuture<PeerEndpoint> lookup(String userId)`) + `PeerEndpoint(host, tlsPort)` record.
+- `PrivateChatController.handleConnect` prefers the gateway when a `PeerLookupGateway` bean AND a selected recipient exist; otherwise falls back to manual host/port. Lookup results are validated (`isPlausible`), stale responses discarded via `lookupGeneration`, and the returned endpoint is treated as unverified addressing data only — TLS identity remains unverified.
+- Required from Member 2: request/response encoding for `0x06`, response message type, error semantics (unknown/offline), Java client API — then a `PeerLookupGateway` bean can be provided (e.g. in Member 4 config or Member 2's own wiring, per team decision).
