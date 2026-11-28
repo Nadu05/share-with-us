@@ -21,6 +21,8 @@ import javafx.scene.layout.VBox;
 import javafx.stage.FileChooser;
 import javafx.stage.Window;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.config.ConfigurableBeanFactory;
+import org.springframework.context.annotation.Scope;
 import org.springframework.stereotype.Component;
 
 import javax.net.ssl.SSLSocket;
@@ -44,8 +46,16 @@ import java.util.ResourceBundle;
  * exists yet. Local echoes are display-only and are NOT delivered or
  * encrypted. TLS status text must never imply verified peer identity: the
  * self-signed peer trust policy is an unresolved team-leader decision.
+ *
+ * <p>Prototype-scoped like the other FXML controllers: every load of
+ * {@code PrivateChatView.fxml} (e.g. navigating away and back to Direct
+ * Chats) gets a fresh controller, so no stale view state or duplicate
+ * listener registrations can accumulate. The underlying
+ * {@code PrivateChatService} remains a singleton and is still only created
+ * lazily via {@link ObjectProvider}.</p>
  */
 @Component
+@Scope(ConfigurableBeanFactory.SCOPE_PROTOTYPE)
 public class PrivateChatController implements Initializable {
 
     /** Documented private-transfer limit: 25 MB (26,214,400 bytes). */
