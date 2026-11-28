@@ -80,6 +80,8 @@ public class PrivateChatController implements Initializable {
     private volatile PresenceService presenceService;
     private volatile Runnable installedPresenceListener;
     private volatile String recipientUserId;
+    /** True while at least one TLS channel is open; guards badge downgrade on failed attempts. */
+    volatile boolean tlsChannelOpen;
 
     public PrivateChatController(ObjectProvider<PrivateChatService> serviceProvider,
                                  ObjectProvider<SessionProvider> sessionProvider,
@@ -100,6 +102,9 @@ public class PrivateChatController implements Initializable {
     private Label presenceLabel;
 
     @FXML
+    private Label peerPresenceDot;
+
+    @FXML
     private Label connectionStatusLabel;
 
     @FXML
@@ -113,6 +118,15 @@ public class PrivateChatController implements Initializable {
 
     @FXML
     private Label senderLabel;
+
+    @FXML
+    private Label securityBadgeLabel;
+
+    @FXML
+    private VBox selectedFileCard;
+
+    @FXML
+    private Label selectedFileStatusLabel;
 
     @FXML
     private Label emptyStateLabel;
@@ -155,6 +169,13 @@ public class PrivateChatController implements Initializable {
 
     @Override
     public void initialize(URL location, ResourceBundle resources) {
+        if (securityBadgeLabel != null) {
+            securityBadgeLabel.setText("Direct P2P • Encryption Pending");
+            applySecurityBadgeStyle("private-chat-status-pending");
+        }
+        if (peerEndpointLabel != null) {
+            peerEndpointLabel.setText("Endpoint: unavailable");
+        }
         // Enter sends; Shift+Enter inserts a newline.
         messageInput.addEventFilter(KeyEvent.KEY_PRESSED, event -> {
             if (event.getCode() == KeyCode.ENTER && !event.isShiftDown()) {
@@ -183,9 +204,6 @@ public class PrivateChatController implements Initializable {
 
         // Display the authenticated local identity when Member 5's session is
         // available; absence of a session is shown honestly, never faked.
-        sessionProvider.ifAvailable(sp -> sp.getCurrentUser().ifPresentOrElse(
-                user -> senderLabel.setText("You: " + displayName(user)),
-                () -> senderLabel.setText("Not signed in")));
     }
 
     /**
@@ -202,6 +220,9 @@ public class PrivateChatController implements Initializable {
         runOnFxThread(() -> {
             peerNameLabel.setText(displayName != null && !displayName.isBlank()
                     ? displayName : (recipientUserId != null ? recipientUserId : "Private Conversation"));
+            if (peerEndpointLabel != null) {
+                peerEndpointLabel.setText("Endpoint: unavailable");
+            }
             refreshPresence();
         });
     }
@@ -210,12 +231,25 @@ public class PrivateChatController implements Initializable {
         String userId = recipientUserId;
         if (userId == null) {
             presenceLabel.setText("Presence: none selected");
-            presenceLabel.setStyle("-fx-text-fill: #64748B; -fx-font-size: 11px;");
+            presenceLabel.setStyle("-fx-text-fill: #94A3B8; -fx-font-size: 11px;");
+            if (peerPresenceDot != null) {
+                peerPresenceDot.setStyle("-fx-text-fill: #94A3B8; -fx-font-size: 10px;");
+            }
+            if (peerEndpointLabel != null) {
+                peerEndpointLabel.setText("Endpoint: unavailable");
+            }
             return;
         }
         PresenceService ps = presenceProvider.getIfAvailable();
         if (ps == null) {
             presenceLabel.setText("Presence: unavailable");
+            presenceLabel.setStyle("-fx-text-fill: #94A3B8; -fx-font-size: 11px;");
+            if (peerEndpointLabel != null) {
+                peerEndpointLabel.setText("Endpoint: unavailable");
+            }
+            if (peerPresenceDot != null) {
+                peerPresenceDot.setStyle("-fx-text-fill: #94A3B8; -fx-font-size: 10px;");
+            }
             return;
         }
         if (presenceService != ps) {
@@ -232,22 +266,48 @@ public class PrivateChatController implements Initializable {
                 peer -> {
                     if (peer.online()) {
                         presenceLabel.setText("Presence: online (discovery) — not a verified connection");
-                        presenceLabel.setStyle("-fx-text-fill: #22C55E; -fx-font-size: 11px;");
+                        presenceLabel.setStyle("-fx-text-fill: #34D399; -fx-font-size: 11px;");
+                        if (peerEndpointLabel != null) {
+                            peerEndpointLabel.setText(peer.ip() + ":" + peer.tlsPort());
+                        }
+                        if (peerPresenceDot != null) {
+                            peerPresenceDot.setStyle("-fx-text-fill: #34D399; -fx-font-size: 10px;");
+                        }
                         // Prefill the manual test fields with the real
                         // discovered endpoint — the user still must click
                         // Connect; nothing auto-connects.
-                        hostField.setText(peer.ip());
-                        portField.setText(String.valueOf(peer.tlsPort()));
+                        if (hostField != null) {
+                            hostField.setText(peer.ip());
+                        }
+                        if (portField != null) {
+                            portField.setText(String.valueOf(peer.tlsPort()));
+                        }
                     } else {
                         presenceLabel.setText("Presence: offline");
-                        presenceLabel.setStyle("-fx-text-fill: #EF4444; -fx-font-size: 11px;");
-                        hostField.clear();
-                        portField.clear();
+                        presenceLabel.setStyle("-fx-text-fill: #F87171; -fx-font-size: 11px;");
+                        if (peerPresenceDot != null) {
+                            peerPresenceDot.setStyle("-fx-text-fill: #F87171; -fx-font-size: 10px;");
+                        }
+                        if (peerEndpointLabel != null) {
+                            peerEndpointLabel.setText("Endpoint: unavailable");
+                        }
+                        if (hostField != null) {
+                            hostField.clear();
+                        }
+                        if (portField != null) {
+                            portField.clear();
+                        }
                     }
                 },
                 () -> {
                     presenceLabel.setText("Presence: unknown");
-                    presenceLabel.setStyle("-fx-text-fill: #F59E0B; -fx-font-size: 11px;");
+                    presenceLabel.setStyle("-fx-text-fill: #FBBF24; -fx-font-size: 11px;");
+                    if (peerPresenceDot != null) {
+                        peerPresenceDot.setStyle("-fx-text-fill: #FBBF24; -fx-font-size: 10px;");
+                    }
+                    if (peerEndpointLabel != null) {
+                        peerEndpointLabel.setText("Endpoint: unavailable");
+                    }
                 });
     }
 
@@ -303,6 +363,11 @@ public class PrivateChatController implements Initializable {
             return;
         }
 
+        if (hostField == null || portField == null) {
+            showAlert("Manual connection unavailable",
+                    "Manual connection controls are hidden in the final Direct Chats UI.");
+            return;
+        }
         String host = hostField.getText() == null ? "" : hostField.getText().trim();
         String portText = portField.getText() == null ? "" : portField.getText().trim();
 
@@ -328,12 +393,16 @@ public class PrivateChatController implements Initializable {
                     svc.start(); // outbound connect requires a running service
                 }
                 SSLSocket socket = svc.connectToPeer(host, port);
-                runOnFxThread(() -> setConnectionStatus(
-                        "TLS channel open to " + host + ":" + port
-                                + " — peer identity NOT verified (trust policy pending)"));
+                runOnFxThread(() -> {
+                    tlsChannelOpen = true;
+                    setTlsBadgeOpen();
+                    setConnectionStatus(
+                            "TLS channel open to " + host + ":" + port
+                                    + " — peer identity NOT verified (trust policy pending)");
+                });
             } catch (Exception e) {
                 runOnFxThread(() -> {
-                    setConnectionStatus("Connection failed");
+                    onConnectAttemptFailed();
                     showAlert("Connection failed",
                             "Could not establish a TLS connection to " + host + ":" + port
                                     + ".\n" + safeMessage(e));
@@ -373,8 +442,12 @@ public class PrivateChatController implements Initializable {
                     return;
                 }
                 runOnFxThread(() -> {
-                    hostField.setText(endpoint.host());
-                    portField.setText(String.valueOf(endpoint.tlsPort()));
+                    if (hostField != null) {
+                        hostField.setText(endpoint.host());
+                    }
+                    if (portField != null) {
+                        portField.setText(String.valueOf(endpoint.tlsPort()));
+                    }
                     setConnectionStatus("Endpoint found: " + endpoint.host()
                             + ":" + endpoint.tlsPort() + " — connecting…");
                 });
@@ -396,12 +469,16 @@ public class PrivateChatController implements Initializable {
                     svc.start();
                 }
                 svc.connectToPeer(host, port);
-                runOnFxThread(() -> setConnectionStatus(
-                        "TLS channel open to " + host + ":" + port
-                                + " — peer identity NOT verified (trust policy pending)"));
+                runOnFxThread(() -> {
+                    tlsChannelOpen = true;
+                    setTlsBadgeOpen();
+                    setConnectionStatus(
+                            "TLS channel open to " + host + ":" + port
+                                    + " — peer identity NOT verified (trust policy pending)");
+                });
             } catch (Exception e) {
                 runOnFxThread(() -> {
-                    setConnectionStatus("Connection failed");
+                    onConnectAttemptFailed();
                     showAlert("Connection failed",
                             "Could not establish a TLS connection to " + host + ":" + port
                                     + ".\n" + safeMessage(e));
@@ -444,6 +521,10 @@ public class PrivateChatController implements Initializable {
         long size = file.length();
         if (size > MAX_FILE_SIZE_BYTES) {
             selectedFileLabel.setText("");
+            if (selectedFileCard != null) {
+                selectedFileCard.setVisible(false);
+                selectedFileCard.setManaged(false);
+            }
             showAlert("File too large",
                     "'" + file.getName() + "' is " + formatSize(size)
                             + ", which exceeds the 25 MB private transfer limit.");
@@ -452,8 +533,33 @@ public class PrivateChatController implements Initializable {
 
         // Selection only — no upload or transmission happens here, and the
         // private transfer protocol is not yet approved.
-        selectedFileLabel.setText(file.getName() + " (" + formatSize(size)
-                + ") — selected; transfer not available yet");
+        selectedFileLabel.setText(file.getName());
+        if (selectedFileStatusLabel != null) {
+            selectedFileStatusLabel.setText(formatSize(size)
+                    + " • Selected • Transfer pending protocol approval");
+        }
+        if (selectedFileCard != null) {
+            selectedFileCard.setVisible(true);
+            selectedFileCard.setManaged(true);
+        }
+    }
+
+    /**
+     * Clears the selected-file UI state only — the user's file on disk is
+     * never touched. Selection was display-only (no upload state exists yet).
+     */
+    @FXML
+    private void handleRemoveSelectedFile() {
+        if (selectedFileLabel != null) {
+            selectedFileLabel.setText("");
+        }
+        if (selectedFileStatusLabel != null) {
+            selectedFileStatusLabel.setText("");
+        }
+        if (selectedFileCard != null) {
+            selectedFileCard.setVisible(false);
+            selectedFileCard.setManaged(false);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -478,7 +584,9 @@ public class PrivateChatController implements Initializable {
             @Override public void onConnectionOpened(SSLSocket socket) {
                 String endpoint = socket.getInetAddress().getHostAddress() + ":" + socket.getPort();
                 runOnFxThread(() -> {
-                    peerEndpointLabel.setText("Peer: " + endpoint);
+                    tlsChannelOpen = true;
+                    peerEndpointLabel.setText(endpoint);
+                    setTlsBadgeOpen();
                     setConnectionStatus(
                             "Connected to " + endpoint
                                     + " — TLS channel open; peer identity NOT verified");
@@ -486,7 +594,11 @@ public class PrivateChatController implements Initializable {
             }
 
             @Override public void onConnectionClosed(SSLSocket socket) {
-                runOnFxThread(() -> setConnectionStatus("Connection closed"));
+                runOnFxThread(() -> {
+                    tlsChannelOpen = false;
+                    setTlsBadgeDisconnected();
+                    setConnectionStatus("Connection closed");
+                });
             }
 
             @Override public void onTransferInit(SSLSocket socket, PrivateFrame frame) {
@@ -552,19 +664,77 @@ public class PrivateChatController implements Initializable {
 
     private void updateListenerStatus(String text) {
         runOnFxThread(() -> {
-            listenerStatusLabel.setText(text);
-            startListenerButton.setDisable(service != null && service.isRunning());
-            stopListenerButton.setDisable(service == null || !service.isRunning());
+            if (listenerStatusLabel != null) {
+                listenerStatusLabel.setText(text);
+            }
+            if (startListenerButton != null) {
+                startListenerButton.setDisable(service != null && service.isRunning());
+            }
+            if (stopListenerButton != null) {
+                stopListenerButton.setDisable(service == null || !service.isRunning());
+            }
         });
     }
 
     private void appendStatusNote(String text) {
-        String current = connectionStatusLabel.getText();
-        connectionStatusLabel.setText(current + " | " + text);
+        if (connectionStatusLabel != null) {
+            String current = connectionStatusLabel.getText();
+            connectionStatusLabel.setText(current + " | " + text);
+        }
     }
 
     private void setConnectionStatus(String status) {
-        connectionStatusLabel.setText(status);
+        if (connectionStatusLabel != null) {
+            connectionStatusLabel.setText(status);
+        }
+    }
+
+    /**
+     * Updates only the TLS security badge. Called exclusively from genuine
+     * TLS lifecycle events — never inferred from arbitrary status text.
+     * Wording never claims peer identity verification or encryption-at-rest:
+     * session-key exchange is still pending team approval.
+     */
+    private void setTlsBadgeOpen() {
+        if (securityBadgeLabel != null) {
+            securityBadgeLabel.setText("Direct P2P • TLS Channel Open");
+            applySecurityBadgeStyle("private-chat-status-connected");
+        }
+    }
+
+    /**
+     * Handles a failed NEW connection attempt. The badge is only dropped to
+     * Disconnected when no TLS channel is currently open — a failed attempt
+     * must not falsely downgrade an existing open channel. Package-private
+     * for focused tests.
+     */
+    void onConnectAttemptFailed() {
+        if (!tlsChannelOpen) {
+            setTlsBadgeDisconnected();
+        }
+        setConnectionStatus("Connection failed");
+    }
+
+    private void setTlsBadgeDisconnected() {
+        if (securityBadgeLabel != null) {
+            securityBadgeLabel.setText("Direct P2P • Disconnected");
+            applySecurityBadgeStyle("private-chat-status-disconnected");
+        }
+    }
+
+    private void setTlsBadgePending() {
+        if (securityBadgeLabel != null) {
+            securityBadgeLabel.setText("Direct P2P • Encryption Pending");
+            applySecurityBadgeStyle("private-chat-status-pending");
+        }
+    }
+
+    private void applySecurityBadgeStyle(String styleClass) {
+        securityBadgeLabel.getStyleClass().removeAll(
+                "private-chat-status-pending",
+                "private-chat-status-connected",
+                "private-chat-status-disconnected");
+        securityBadgeLabel.getStyleClass().add(styleClass);
     }
 
     // ------------------------------------------------------------------
@@ -579,12 +749,33 @@ public class PrivateChatController implements Initializable {
         runOnFxThread(() -> setConnectionStatus(status));
     }
 
+    /**
+     * Public hook for explicit TLS lifecycle states only. Accepts strict
+     * values — {@code "open"} → channel open, {@code "closed"}/
+     * {@code "failed"}/{@code "disconnected"} → disconnected, anything else
+     * → pending. Ambiguous strings containing "open" (e.g. "not open")
+     * never produce an open badge.
+     */
     public void setTlsStatus(String status) {
-        runOnFxThread(() -> tlsStatusLabel.setText("TLS: " + status));
+        runOnFxThread(() -> {
+            String s = status == null ? "" : status.trim().toLowerCase(java.util.Locale.ROOT);
+            if (s.equals("open")) {
+                setTlsBadgeOpen();
+            } else if (s.equals("closed") || s.equals("failed") || s.equals("disconnected")) {
+                setTlsBadgeDisconnected();
+            } else {
+                setTlsBadgePending();
+            }
+        });
     }
 
     public void setSha256Status(String status) {
-        runOnFxThread(() -> sha256StatusLabel.setText("SHA-256: " + status));
+        runOnFxThread(() -> {
+            if (selectedFileStatusLabel != null && status != null) {
+                selectedFileStatusLabel.setText(selectedFileStatusLabel.getText()
+                        + " • SHA-256 " + status);
+            }
+        });
     }
 
     /** Displays a message received from the remote peer (future backend hook). */
