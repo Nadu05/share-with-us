@@ -1,5 +1,7 @@
 package com.sharewithus.ui;
 
+import com.sharewithus.common.SessionProvider;
+import com.sharewithus.common.UserSession;
 import com.sharewithus.transfer.PrivateChatService;
 import com.sharewithus.transfer.PrivateFrame;
 import javafx.application.Platform;
@@ -63,11 +65,15 @@ public class PrivateChatController implements Initializable {
     private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern("HH:mm");
 
     private final ObjectProvider<PrivateChatService> serviceProvider;
+    private final ObjectProvider<SessionProvider> sessionProvider;
     private volatile PrivateChatService service;
+    private volatile PrivateChatService.Listener installedListener;
     private volatile boolean listenerRegistered = false;
 
-    public PrivateChatController(ObjectProvider<PrivateChatService> serviceProvider) {
+    public PrivateChatController(ObjectProvider<PrivateChatService> serviceProvider,
+                                 ObjectProvider<SessionProvider> sessionProvider) {
         this.serviceProvider = serviceProvider;
+        this.sessionProvider = sessionProvider;
     }
 
     @FXML
@@ -84,6 +90,9 @@ public class PrivateChatController implements Initializable {
 
     @FXML
     private Label peerEndpointLabel;
+
+    @FXML
+    private Label senderLabel;
 
     @FXML
     private Label emptyStateLabel;
@@ -141,6 +150,17 @@ public class PrivateChatController implements Initializable {
         sendP2PButton.setTooltip(new javafx.scene.control.Tooltip(
                 "Sending is disabled: the session-key exchange and private "
                         + "message protocol are pending team-leader approval."));
+
+        // Display the authenticated local identity when Member 5's session is
+        // available; absence of a session is shown honestly, never faked.
+        sessionProvider.ifAvailable(sp -> sp.getCurrentUser().ifPresentOrElse(
+                user -> senderLabel.setText("You: " + displayName(user)),
+                () -> senderLabel.setText("Not signed in")));
+    }
+
+    private static String displayName(UserSession user) {
+        String name = user.displayName();
+        return (name == null || name.isBlank()) ? user.userId() : name;
     }
 
     // ------------------------------------------------------------------
@@ -279,7 +299,7 @@ public class PrivateChatController implements Initializable {
     }
 
     private void installServiceListener(PrivateChatService svc) {
-        svc.setListener(new PrivateChatService.Listener() {
+        PrivateChatService.Listener listener = new PrivateChatService.Listener() {
             @Override public void onConnectionOpened(SSLSocket socket) {
                 String endpoint = socket.getInetAddress().getHostAddress() + ":" + socket.getPort();
                 runOnFxThread(() -> {
@@ -323,7 +343,25 @@ public class PrivateChatController implements Initializable {
                     appendStatusNote("Protocol error: " + reason);
                 });
             }
-        });
+        };
+        svc.setListener(listener);
+        installedListener = listener;
+    }
+
+    /**
+     * Detaches this controller's service listener when the view is unloaded.
+     * Identity-checked removal means a stale controller can never remove a
+     * newer controller's listener, and the shared {@code PrivateChatService}
+     * keeps running — listener removal does not stop sockets or the TLS
+     * listener. Safe to call multiple times and from any thread.
+     */
+    public void dispose() {
+        PrivateChatService svc = service;
+        PrivateChatService.Listener listener = installedListener;
+        if (svc != null && listener != null) {
+            svc.removeListener(listener);
+        }
+        installedListener = null;
     }
 
     // ------------------------------------------------------------------

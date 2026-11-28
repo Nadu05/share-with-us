@@ -67,6 +67,18 @@ class PrivateChatViewRegistrarTest {
                 new TlsKeyStoreManager(
                         Path.of(props.getSecurity().getKeystorePath()),
                         "test-only-password".toCharArray()));
+        // Member 5 session contract stub: controller reads sender identity
+        // through ObjectProvider, so a missing bean is also safe — register
+        // one to exercise the authenticated path.
+        ctx.getBeanFactory().registerSingleton("sessionProvider",
+                new com.sharewithus.common.SessionProvider() {
+                    @Override public java.util.Optional<com.sharewithus.common.UserSession> getCurrentUser() {
+                        return java.util.Optional.of(new com.sharewithus.common.UserSession(
+                                "user-1", "Test User", "testuser"));
+                    }
+                    @Override public void addSessionListener(java.util.function.Consumer<java.util.Optional<com.sharewithus.common.UserSession>> l) { }
+                    @Override public void removeSessionListener(java.util.function.Consumer<java.util.Optional<com.sharewithus.common.UserSession>> l) { }
+                });
         ctx.refresh();
         return ctx;
     }
@@ -154,5 +166,66 @@ class PrivateChatViewRegistrarTest {
             assertThat(second).isNotNull();
             assertThat(first).isNotSameAs(second);
         }
+    }
+
+    @Test
+    @DisplayName("addReceivedMessage displays a received bubble on the FX thread")
+    void addReceivedMessage_showsBubble() throws Exception {
+        FakeShellHost host = new FakeShellHost();
+        try (AnnotationConfigApplicationContext ctx = minimalContext()) {
+            new PrivateChatViewRegistrar(host, ctx);
+            Supplier<Parent> factory = host.views.get(ShellSection.DIRECT_CHATS);
+
+            AtomicReference<Parent> rootRef = new AtomicReference<>();
+            AtomicReference<Object> ctrlRef = new AtomicReference<>();
+            // Load via our own loader so we can retrieve the controller.
+            onFxThread(() -> {
+                try {
+                    javafx.fxml.FXMLLoader loader = new javafx.fxml.FXMLLoader(
+                            getClass().getResource("/fxml/PrivateChatView.fxml"));
+                    loader.setControllerFactory(ctx::getBean);
+                    Parent root = loader.load();
+                    rootRef.set(root);
+                    ctrlRef.set(loader.getController());
+                } catch (java.io.IOException e) {
+                    throw new IllegalStateException(e);
+                }
+                return null;
+            });
+
+            PrivateChatController controller =
+                    (PrivateChatController) ctrlRef.get();
+            assertThat(controller).isNotNull();
+
+            // Count message rows before/after invoking the public hook.
+            javafx.scene.control.ScrollPane scroll = findScrollPane(rootRef.get());
+            javafx.scene.layout.VBox box =
+                    (javafx.scene.layout.VBox) scroll.getContent();
+            int before = box.getChildren().size();
+
+            controller.addReceivedMessage("incoming test message");
+
+            // addReceivedMessage marshals via Platform.runLater; wait for it.
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (box.getChildren().size() == before && System.nanoTime() < deadline) {
+                Thread.sleep(10);
+            }
+            assertThat(box.getChildren().size()).isEqualTo(before + 1);
+        }
+    }
+
+    private static javafx.scene.control.ScrollPane findScrollPane(Parent root) {
+        if (root instanceof javafx.scene.control.ScrollPane sp) {
+            return sp;
+        }
+        for (javafx.scene.Node child : root.getChildrenUnmodifiable()) {
+            if (child instanceof Parent p) {
+                javafx.scene.control.ScrollPane found = findScrollPane(p);
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
+        return null;
     }
 }

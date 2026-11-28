@@ -982,4 +982,30 @@ class PrivateChatServiceTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("not managed");
     }
+
+    @Test
+    @DisplayName("removeListener clears only the identical listener instance")
+    void removeListener_identityChecked() {
+        PrivateChatService service = newServiceUnchecked();
+        PrivateChatService.Listener first = new PrivateChatService.Listener() { };
+        PrivateChatService.Listener second = new PrivateChatService.Listener() { };
+
+        service.setListener(first);
+        // Removing a different instance must not clear the registered one.
+        assertThat(service.removeListener(second)).isFalse();
+        service.setListener(second);
+        assertThat(service.removeListener(first)).isFalse();
+        assertThat(service.removeListener(second)).isTrue();
+        assertThat(service.removeListener(second)).isFalse(); // idempotent
+    }
+
+    private PrivateChatService newServiceUnchecked() {
+        // newService() throws IOException; tests calling this helper do not
+        // perform I/O, so wrap the checked exception.
+        try {
+            return newService();
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+    }
 }

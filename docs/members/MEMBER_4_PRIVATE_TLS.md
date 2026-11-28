@@ -38,3 +38,31 @@ Owns **private text messages and private file transfers (up to 25 MB)** sent **d
 - [ ] Inspect traffic (or unit test) to confirm TLS handshake + AES-256-GCM encryption on port 5001.
 - [ ] Verify SHA-256 validation succeeds for private files up to 25 MB and rejects tampered payloads.
 - [ ] Verify private conversation history is visible only to sender and recipient.
+
+---
+
+## 6. Implementation Status & Integration Contracts (Member 4)
+
+### Implemented (independently verified, 203+ automated tests)
+- `PrivateTlsPeer` — TLS 1.3 listener/client on TCP 5001, handshake timeouts, safe socket lifecycle.
+- `TlsKeyStoreManager` — in-process PKCS12 (RSA-2048 self-signed), env/sysprop password resolution, atomic no-overwrite publish, alias/key/cert validation.
+- `CryptoHelper` — AES-256-GCM (fresh 12-byte IV per payload, 128-bit tag), SHA-256 helpers.
+- `PrivateTransferSession` — per-connection payload crypto; accepts a caller-supplied `SecretKey` (key exchange is NOT implemented).
+- `PrivateFileTransfer` — bounded-memory chunking (48 KB internal), filename sanitization, `Reassembler` with sequence/size/SHA-256-before-publish/no-overwrite/temp-cleanup.
+- `PrivateChatService` — transport orchestration: one reader per socket, serialized writes, one transfer per connection, exactly-once ACK completion, 25 MB FILE-only limit.
+- `PrivateChatView`/`Controller`/`Registrar`/`PrivateChatConfig` — dark-theme UI per design tokens, lazy Spring beans, prototype controller, `DIRECT_CHATS` shell registration, honest status text, Send P2P disabled.
+
+### Security assumptions & limitations
+- TLS encrypts the channel but does **not** verify peer identity — the self-signed certificate trust policy is an unresolved team decision. UI states this explicitly.
+- `encryptedSessionKey` wire semantics are unspecified; production code never places raw key bytes in it. No session-key exchange exists yet — real message/file sending is disabled.
+- `PrivateFrameCodec` wire format is locally proposed, not team-approved.
+- Byte counts reported on completion are encrypted payload bytes, not plaintext.
+
+### Contracts required from other members
+- **Member 2:** `PEER_LOOKUP` (`0x06`) client API — request/response encoding, response type code, Java interface — to replace the manual host/port test connect.
+- **Member 3:** persistence API for verified private files (destination selection, `FileRecord` metadata, sender/recipient association, SHA-256 propagation, duplicate-name policy, Saved Area notification event).
+- **Member 5:** recipient-selection contract — a way to pass the chosen peer identity into `DIRECT_CHATS` (current `ShellHost.navigateTo` carries no payload). `SessionProvider`/`UserSession` is consumed for local sender identity only.
+- **Team lead:** session-key exchange mechanism, peer certificate trust/identity policy, private message envelope format, chunk-size approval.
+
+### Running Member 4 tests independently
+`mvn test -Dtest='PrivateChatServiceTest,PrivateFileTransferTest,PrivateTransferSessionTest,PrivateTlsPeerTest,PrivateFrameCodecTest,PrivateFrameTest,CryptoHelperTest,TlsKeyStoreManagerTest,PrivateChatConfigTest,PrivateChatViewRegistrarTest'`

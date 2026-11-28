@@ -131,8 +131,22 @@ public class PrivateChatService {
         this.maxFileSizeBytes = appProperties.getFiles().getMaxSizeBytes();
     }
 
-    public void setListener(Listener listener) {
+    public synchronized void setListener(Listener listener) {
         this.listener = listener;
+    }
+
+    /**
+     * Removes {@code listener} only if it is still the registered one.
+     * Identity-checked so disposing an older controller can never remove a
+     * newer controller's listener. The service itself keeps running —
+     * listener removal does not stop sockets or the TLS listener.
+     */
+    public synchronized boolean removeListener(Listener listener) {
+        if (this.listener == listener) {
+            this.listener = null;
+            return true;
+        }
+        return false;
     }
 
     /**

@@ -54,6 +54,10 @@
                        text="Not connected"
                        style="-fx-text-fill: #94A3B8; -fx-font-size: 13px;"/>
 
+                <Label fx:id="senderLabel"
+                       text="Not signed in"
+                       style="-fx-text-fill: #64748B; -fx-font-size: 11px;"/>
+
                 <Region HBox.hgrow="ALWAYS"/>
 
                 <Label fx:id="tlsStatusLabel"
