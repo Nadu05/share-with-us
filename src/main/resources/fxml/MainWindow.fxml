@@ -53,11 +53,12 @@
                 <padding><Insets top="10" right="12" bottom="10" left="12"/></padding>
                 <HBox alignment="CENTER_LEFT" spacing="8">
                     <Region styleClass="status-dot-online"/>
-                    <Label text="Connected to LAN" style="-fx-font-weight: bold; -fx-font-size: 12px;"/>
+                    <Label text="Connected to LAN" style="-fx-font-weight: bold; -fx-font-size: 12px; -fx-text-fill: #FFFFFF;"/>
                 </HBox>
                 <Label fx:id="portsSummaryLabel"
                        text="TCP 5000 • TLS 5001&#10;UDP 5002 • HTTP 8080"
-                       styleClass="text-meta, mono-text"/>
+                       styleClass="text-meta, mono-text"
+                       style="-fx-text-fill: #FFFFFF;"/>
             </VBox>
 
             <!-- Logged-in User Profile Footer -->
@@ -67,7 +68,7 @@
                     <Label fx:id="sidebarAvatarLabel" text="U" styleClass="avatar-circle"/>
                     <VBox spacing="1" HBox.hgrow="ALWAYS">
                         <Label fx:id="sidebarDisplayNameLabel" text="User"
-                               style="-fx-font-weight: bold; -fx-font-size: 13px;"/>
+                               style="-fx-font-weight: bold; -fx-font-size: 13px; -fx-text-fill: #FFFFFF;"/>
                         <Label fx:id="sidebarUsernameLabel" text="@user" styleClass="text-meta"/>
                     </VBox>
                 </HBox>

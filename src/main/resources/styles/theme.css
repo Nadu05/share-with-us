@@ -369,6 +369,36 @@
     -fx-font-weight: bold;
 }
 
+/* Dropdown menu popup (MenuButton / ContextMenu) – dark theme */
+.context-menu,
+.menu-popup {
+    -fx-background-color: -bg-elevated;
+    -fx-border-color: -border-subtle;
+    -fx-border-width: 1px;
+    -fx-background-radius: 8px;
+    -fx-border-radius: 8px;
+}
+
+.context-menu .label,
+.menu-popup .label {
+    -fx-text-fill: -text-primary;
+}
+
+.context-menu .menu-item:hover .label,
+.menu-popup .menu-item:hover .label {
+    -fx-text-fill: #FFFFFF;
+}
+
+.context-menu .menu-item:hover,
+.menu-popup .menu-item:hover {
+    -fx-background-color: rgba(59, 130, 246, 0.22);
+}
+
+.context-menu .menu-item.menu-danger .label,
+.menu-popup .menu-item.menu-danger .label {
+    -fx-text-fill: #FCA5A5;
+}
+
 /* Avatar */
 .avatar-circle {
     -fx-background-color: -accent-primary;
