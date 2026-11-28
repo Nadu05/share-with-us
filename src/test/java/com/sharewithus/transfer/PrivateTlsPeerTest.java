@@ -15,6 +15,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -26,6 +29,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -194,6 +198,72 @@ class PrivateTlsPeerTest {
     }
 
     @Test
+    @DisplayName("an unexpected frame handler error closes only that connection; the listener keeps accepting")
+    void frameHandler_unexpectedError_doesNotKillListener() throws Exception {
+        PrivateTlsPeer serverPeer = createPeer(0);
+        AtomicBoolean shouldThrow = new AtomicBoolean(true);
+        CountDownLatch firstFrameHandled = new CountDownLatch(1);
+        CountDownLatch secondFrameHandled = new CountDownLatch(1);
+
+        serverPeer.setFrameHandler((frame, socket) -> {
+            firstFrameHandled.countDown();
+            if (shouldThrow.get()) {
+                throw new IllegalStateException("simulated handler failure");
+            }
+            secondFrameHandled.countDown();
+        });
+        serverPeer.start();
+
+        PrivateTlsPeer clientPeer = createPeer(0);
+        PrivateFrame ack = PrivateFrame.ack(PrivateFrame.AckStatus.SUCCESS, "ping");
+
+        // First connection: handler throws; the worker must close that socket safely.
+        try (SSLSocket first = clientPeer.connect("127.0.0.1", serverPeer.getPort())) {
+            clientPeer.sendFrame(first, ack);
+            assertThat(firstFrameHandled.await(5, TimeUnit.SECONDS)).isTrue();
+        }
+
+        // Listener must still accept a second connection and deliver its frame.
+        shouldThrow.set(false);
+        try (SSLSocket second = clientPeer.connect("127.0.0.1", serverPeer.getPort())) {
+            clientPeer.sendFrame(second, ack);
+            assertThat(secondFrameHandled.await(5, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
+    @DisplayName("connect should time out when the remote peer accepts TCP but never completes the TLS handshake")
+    void connect_toSilentTcpListener_timesOut() throws Exception {
+        PrivateTlsPeer clientPeer = createPeer(0);
+
+        try (ServerSocket silentListener = new ServerSocket(0)) {
+            // Accept the TCP connection but never speak TLS, stalling the handshake.
+            ExecutorService holder = Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "silent-tcp-listener");
+                t.setDaemon(true);
+                return t;
+            });
+            holder.submit(() -> {
+                try {
+                    Socket accepted = silentListener.accept();
+                    Thread.sleep(30_000);
+                    accepted.close();
+                } catch (Exception ignored) {
+                }
+            });
+
+            long startNanos = System.nanoTime();
+            assertThatThrownBy(() -> clientPeer.connect("127.0.0.1", silentListener.getLocalPort()))
+                    .isInstanceOf(SocketTimeoutException.class);
+            long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000;
+            // Handshake timeout is 10s; allow generous slack but prove it is bounded.
+            assertThat(elapsedMs).isLessThan(30_000);
+
+            holder.shutdownNow();
+        }
+    }
+
+    @Test
     @DisplayName("connect should fail safely with IOException when target is unreachable")
     void connect_toUnreachablePort_throwsIOException() {
         PrivateTlsPeer clientPeer = createPeer(0);
@@ -211,9 +281,14 @@ class PrivateTlsPeerTest {
         Files.deleteIfExists(tempKeystore); // keytool requires the file to not pre-exist as 0-byte
         tempKeystore.toFile().deleteOnExit();
 
-        String keytoolExe = Path.of(System.getProperty("java.home"), "bin", "keytool").toString();
+        boolean isWindows = System.getProperty("os.name", "").toLowerCase().contains("win");
+        String keytoolExe = Path.of(System.getProperty("java.home"), "bin",
+                isWindows ? "keytool.exe" : "keytool").toString();
 
-        Process process = new ProcessBuilder(
+        Path outputFile = Files.createTempFile("tls-peer-test-output", ".log");
+        outputFile.toFile().deleteOnExit();
+
+        ProcessBuilder pb = new ProcessBuilder(
                 keytoolExe,
                 "-genkeypair",
                 "-alias", "test-peer",
@@ -225,11 +300,29 @@ class PrivateTlsPeerTest {
                 "-keypass", "testpass",
                 "-dname", "CN=localhost",
                 "-storetype", "PKCS12"
-        ).redirectErrorStream(true).start();
+        );
+        // Redirect output to a file so the process can never block on a full pipe
+        // buffer, and so diagnostics remain available after termination.
+        pb.redirectErrorStream(true);
+        pb.redirectOutput(outputFile.toFile());
 
-        String processOutput = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        boolean finished = process.waitFor(10, TimeUnit.SECONDS);
-        if (!finished || process.exitValue() != 0) {
+        Process process = pb.start();
+        boolean finished = process.waitFor(15, TimeUnit.SECONDS);
+        if (!finished) {
+            // Real timeout: forcibly kill and wait for termination before
+            // inspecting the process state.
+            process.destroyForcibly();
+            finished = process.waitFor(5, TimeUnit.SECONDS);
+        }
+
+        String processOutput = Files.readString(outputFile);
+        Files.deleteIfExists(outputFile);
+
+        if (!finished) {
+            throw new IllegalStateException("keytool did not terminate within the timeout "
+                    + "even after forced termination");
+        }
+        if (process.exitValue() != 0) {
             throw new IllegalStateException("keytool failed to generate test keystore (exit "
                     + process.exitValue() + "): " + processOutput);
         }

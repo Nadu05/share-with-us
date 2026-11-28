@@ -13,6 +13,7 @@ public class AppProperties {
     private final Files files = new Files();
     private final Rooms rooms = new Rooms();
     private final Retention retention = new Retention();
+    private final Security security = new Security();
 
     public Ports getPorts() { return ports; }
     public Discovery getDiscovery() { return discovery; }
@@ -20,6 +21,7 @@ public class AppProperties {
     public Files getFiles() { return files; }
     public Rooms getRooms() { return rooms; }
     public Retention getRetention() { return retention; }
+    public Security getSecurity() { return security; }
 
     public static class Ports {
         private int control = 5000;
@@ -73,5 +75,12 @@ public class AppProperties {
 
         public int getDays() { return days; }
         public void setDays(int days) { this.days = days; }
+    }
+
+    public static class Security {
+        private String keystorePath = "./data/security/private-peer.p12";
+
+        public String getKeystorePath() { return keystorePath; }
+        public void setKeystorePath(String keystorePath) { this.keystorePath = keystorePath; }
     }
 }

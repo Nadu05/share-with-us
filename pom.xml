@@ -42,6 +42,20 @@
             <artifactId>jackson-databind</artifactId>
         </dependency>
 
+        <!-- BouncyCastle: public API for RSA key generation, self-signed X.509 certificate
+             creation and PKCS12 keystore writing without shelling out to keytool
+             (which would expose passwords as process arguments). -->
+        <dependency>
+            <groupId>org.bouncycastle</groupId>
+            <artifactId>bcprov-jdk18on</artifactId>
+            <version>1.78.1</version>
+        </dependency>
+        <dependency>
+            <groupId>org.bouncycastle</groupId>
+            <artifactId>bcpkix-jdk18on</artifactId>
+            <version>1.78.1</version>
+        </dependency>
+
         <!-- JavaFX Desktop UI -->
         <dependency>
             <groupId>org.openjfx</groupId>
