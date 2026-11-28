@@ -108,7 +108,9 @@ public class SavedAreaController {
 
         exportButton.setDisable(true);
         itemsListView.setCellFactory(list -> new SavedItemCell());
-        itemsListView.setPlaceholder(new Label("No saved items yet.\nSaved messages and files will appear here."));
+        Label emptyPlaceholder = new Label("No saved items yet.\nSaved messages and files will appear here.");
+        emptyPlaceholder.setStyle("-fx-text-fill: #FFFFFF; -fx-font-size: 13px;");
+        itemsListView.setPlaceholder(emptyPlaceholder);
 
         searchField.textProperty().addListener((obs, oldV, newV) -> refreshItems());
         refreshItems();
@@ -384,12 +386,13 @@ public class SavedAreaController {
         SavedItemCell() {
             selectionBox.getStyleClass().add("check-box");
             typeBadge.setMinWidth(Region.USE_PREF_SIZE);
-            titleLabel.setStyle("-fx-font-weight: bold;");
+            titleLabel.setStyle("-fx-font-weight: bold; -fx-text-fill: #FFFFFF;");
             titleLabel.setMaxWidth(Double.MAX_VALUE);
             VBox textCol = new VBox(2, titleLabel, metaLabel);
             HBox.setHgrow(textCol, Priority.ALWAYS);
 
             actionsButton.getStyleClass().add("btn-secondary");
+            actionsButton.setStyle("-fx-text-fill: #FFFFFF;");
             openButton.getStyleClass().add("btn-secondary");
 
             graphic = new HBox(10, selectionBox, typeBadge, textCol, sizeLabel, openButton, actionsButton);
