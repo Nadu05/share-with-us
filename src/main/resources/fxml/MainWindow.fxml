@@ -1,14 +1,123 @@
 <?xml version="1.0" encoding="UTF-8"?>
 
+<?import javafx.geometry.Insets?>
+<?import javafx.scene.control.Button?>
 <?import javafx.scene.control.Label?>
 <?import javafx.scene.layout.BorderPane?>
+<?import javafx.scene.layout.HBox?>
+<?import javafx.scene.layout.Priority?>
+<?import javafx.scene.layout.Region?>
 <?import javafx.scene.layout.StackPane?>
+<?import javafx.scene.layout.VBox?>
 
 <BorderPane xmlns="http://javafx.com/javafx/21"
-            xmlns:fx="http://javafx.com/fxml/1">
+            xmlns:fx="http://javafx.com/fxml/1"
+            fx:controller="com.sharewithus.ui.MainWindowController"
+            styleClass="app-root"
+            prefWidth="1120" prefHeight="720">
+
+    <!-- Left Navigation Sidebar (220px) -->
+    <left>
+        <VBox styleClass="sidebar" prefWidth="220" minWidth="220" maxWidth="220" spacing="16">
+            <padding>
+                <Insets top="18" right="14" bottom="16" left="14"/>
+            </padding>
+
+            <!-- Brand Header -->
+            <VBox spacing="2">
+                <Label text="Share With Us" styleClass="heading-md"/>
+                <Label text="LOCAL NETWORK" styleClass="text-meta"
+                       style="-fx-text-fill: #93C5FD; -fx-font-weight: bold;"/>
+            </VBox>
+
+            <!-- Workspace Navigation Tabs -->
+            <VBox spacing="6">
+                <Button fx:id="discoveryNavButton" text="Discovery"
+                        onAction="#onNavigateDiscovery"
+                        maxWidth="Infinity" styleClass="nav-tab"/>
+                <Button fx:id="activeRoomsNavButton" text="Active Rooms"
+                        onAction="#onNavigateActiveRooms"
+                        maxWidth="Infinity" styleClass="nav-tab"/>
+                <Button fx:id="directChatsNavButton" text="Direct Chats"
+                        onAction="#onNavigateDirectChats"
+                        maxWidth="Infinity" styleClass="nav-tab"/>
+                <Button fx:id="savedAreaNavButton" text="Saved Area"
+                        onAction="#onNavigateSavedArea"
+                        maxWidth="Infinity" styleClass="nav-tab"/>
+            </VBox>
+
+            <Region VBox.vgrow="ALWAYS"/>
+
+            <!-- Bottom LAN Status Widget -->
+            <VBox styleClass="elevated-card" spacing="6">
+                <padding><Insets top="10" right="12" bottom="10" left="12"/></padding>
+                <HBox alignment="CENTER_LEFT" spacing="8">
+                    <Region styleClass="status-dot-online"/>
+                    <Label text="Connected to LAN" style="-fx-font-weight: bold; -fx-font-size: 12px;"/>
+                </HBox>
+                <Label fx:id="portsSummaryLabel"
+                       text="TCP 5000 • TLS 5001&#10;UDP 5002 • HTTP 8080"
+                       styleClass="text-meta, mono-text"/>
+            </VBox>
+
+            <!-- Logged-in User Profile Footer -->
+            <VBox styleClass="elevated-card" spacing="10">
+                <padding><Insets top="10" right="12" bottom="10" left="12"/></padding>
+                <HBox alignment="CENTER_LEFT" spacing="10">
+                    <Label fx:id="sidebarAvatarLabel" text="U" styleClass="avatar-circle"/>
+                    <VBox spacing="1" HBox.hgrow="ALWAYS">
+                        <Label fx:id="sidebarDisplayNameLabel" text="User"
+                               style="-fx-font-weight: bold; -fx-font-size: 13px;"/>
+                        <Label fx:id="sidebarUsernameLabel" text="@user" styleClass="text-meta"/>
+                    </VBox>
+                </HBox>
+                <Button text="Sign out" onAction="#onSignOut"
+                        maxWidth="Infinity" styleClass="btn-danger-outline"/>
+            </VBox>
+        </VBox>
+    </left>
+
+    <!-- Top Status Bar + Center Content + Optional Right Sidebar -->
     <center>
-        <StackPane>
-            <Label text="Share With Us – Initial Setup Ready"/>
-        </StackPane>
+        <BorderPane styleClass="app-root">
+            <top>
+                <HBox styleClass="top-bar" prefHeight="52" minHeight="52" maxHeight="52"
+                      alignment="CENTER_LEFT" spacing="12">
+                    <padding>
+                        <Insets top="8" right="20" bottom="8" left="20"/>
+                    </padding>
+
+                    <VBox alignment="CENTER_LEFT" spacing="1">
+                        <Label fx:id="sectionTitleLabel" text="Discovery" styleClass="heading-md"/>
+                        <Label fx:id="sectionSubtitleLabel" text="LAN Room Discovery • UDP 5002"
+                               styleClass="text-meta"/>
+                    </VBox>
+
+                    <Region HBox.hgrow="ALWAYS"/>
+
+                    <Label text="LAN CONNECTED" styleClass="pill-online"/>
+
+                    <HBox alignment="CENTER_LEFT" spacing="8">
+                        <Label fx:id="topAvatarLabel" text="U" styleClass="avatar-circle"/>
+                        <Label fx:id="topDisplayNameLabel" text="User"
+                               style="-fx-font-weight: bold; -fx-font-size: 12px;"/>
+                    </HBox>
+                </HBox>
+            </top>
+
+            <center>
+                <StackPane fx:id="centerContentPane" styleClass="app-root">
+                    <padding>
+                        <Insets top="16" right="20" bottom="16" left="20"/>
+                    </padding>
+                </StackPane>
+            </center>
+
+            <right>
+                <StackPane fx:id="rightPanelContainer" styleClass="right-panel"
+                           prefWidth="240" minWidth="240" maxWidth="240"
+                           visible="false" managed="false"/>
+            </right>
+        </BorderPane>
     </center>
 </BorderPane>
