@@ -1,5 +1,7 @@
 package com.sharewithus.ui;
 
+import com.sharewithus.transfer.PrivateChatService;
+import com.sharewithus.transfer.PrivateFrame;
 import javafx.application.Platform;
 import javafx.fxml.FXML;
 import javafx.fxml.Initializable;
@@ -7,19 +9,23 @@ import javafx.geometry.Pos;
 import javafx.scene.Scene;
 import javafx.scene.control.Alert;
 import javafx.scene.control.Button;
-import javafx.stage.FileChooser;
 import javafx.scene.control.Label;
 import javafx.scene.control.ScrollPane;
 import javafx.scene.control.TextArea;
+import javafx.scene.control.TextField;
 import javafx.scene.input.KeyCode;
 import javafx.scene.input.KeyEvent;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.VBox;
+import javafx.stage.FileChooser;
 import javafx.stage.Window;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Component;
 
+import javax.net.ssl.SSLSocket;
 import java.io.File;
+import java.io.IOException;
 import java.net.URL;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
@@ -28,11 +34,16 @@ import java.util.ResourceBundle;
 /**
  * Controller for the Member 4 private chat view ({@code PrivateChatView.fxml}).
  *
- * UI layer only: displays locally composed messages and file selections, and
- * exposes status/message methods for the future {@code PrivateChatService}
- * backend. No networking, TLS, encryption, key exchange, PEER_LOOKUP, or file
- * transmission is performed here — messages shown locally are NOT delivered
- * or encrypted and must not be presented as such.
+ * Wires the UI to {@link PrivateChatService} (transport plumbing only). The
+ * service bean is requested lazily via {@link ObjectProvider} so the PKCS12
+ * keystore and TCP 5001 listener are only created when the user explicitly
+ * starts the listener or initiates a manual connection test.
+ *
+ * <b>Security truthfulness:</b> the Send button is disabled — no
+ * TRANSFER_INIT / DATA_CHUNK frames are sent and no session-key exchange
+ * exists yet. Local echoes are display-only and are NOT delivered or
+ * encrypted. TLS status text must never imply verified peer identity: the
+ * self-signed peer trust policy is an unresolved team-leader decision.
  */
 @Component
 public class PrivateChatController implements Initializable {
@@ -40,6 +51,14 @@ public class PrivateChatController implements Initializable {
     /** Documented private-transfer limit: 25 MB (26,214,400 bytes). */
     private static final long MAX_FILE_SIZE_BYTES = 26_214_400L;
     private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern("HH:mm");
+
+    private final ObjectProvider<PrivateChatService> serviceProvider;
+    private volatile PrivateChatService service;
+    private volatile boolean listenerRegistered = false;
+
+    public PrivateChatController(ObjectProvider<PrivateChatService> serviceProvider) {
+        this.serviceProvider = serviceProvider;
+    }
 
     @FXML
     private Label peerNameLabel;
@@ -71,6 +90,24 @@ public class PrivateChatController implements Initializable {
     @FXML
     private Label selectedFileLabel;
 
+    @FXML
+    private Button startListenerButton;
+
+    @FXML
+    private Button stopListenerButton;
+
+    @FXML
+    private Label listenerStatusLabel;
+
+    @FXML
+    private TextField hostField;
+
+    @FXML
+    private TextField portField;
+
+    @FXML
+    private Button connectButton;
+
     @Override
     public void initialize(URL location, ResourceBundle resources) {
         // Enter sends; Shift+Enter inserts a newline.
@@ -80,6 +117,86 @@ public class PrivateChatController implements Initializable {
                 handleSend();
             }
         });
+
+        // Sending is unavailable until the team defines the session-key
+        // exchange and private message protocol. handleSend remains for
+        // local echo only and is not reachable while the button is disabled.
+        sendButton.setDisable(true);
+        sendButton.setTooltip(new javafx.scene.control.Tooltip(
+                "Sending is disabled: the session-key exchange and private "
+                        + "message protocol are pending team-leader approval."));
+    }
+
+    // ------------------------------------------------------------------
+    // Listener lifecycle (Member 4 transport controls)
+    // ------------------------------------------------------------------
+
+    @FXML
+    private void handleStartListener() {
+        try {
+            PrivateChatService svc = ensureService();
+            if (!svc.isRunning()) {
+                svc.start();
+            }
+            updateListenerStatus("Listening on TCP " + svc.getPort());
+        } catch (IOException | RuntimeException e) {
+            showAlert("Failed to start TLS listener",
+                    "Could not bind the private TLS listener: " + safeMessage(e));
+        }
+    }
+
+    @FXML
+    private void handleStopListener() {
+        PrivateChatService svc = service;
+        if (svc != null) {
+            svc.stop();
+        }
+        updateListenerStatus("Stopped");
+    }
+
+    // ------------------------------------------------------------------
+    // Manual connection test (temporary; PEER_LOOKUP pending team approval)
+    // ------------------------------------------------------------------
+
+    @FXML
+    private void handleConnect() {
+        String host = hostField.getText() == null ? "" : hostField.getText().trim();
+        String portText = portField.getText() == null ? "" : portField.getText().trim();
+
+        if (host.isEmpty()) {
+            showAlert("Missing host", "Enter the remote peer's host address.");
+            return;
+        }
+        int port;
+        try {
+            port = Integer.parseInt(portText);
+            if (port <= 0 || port > 65535) {
+                throw new NumberFormatException();
+            }
+        } catch (NumberFormatException e) {
+            showAlert("Invalid port", "Enter a TCP port between 1 and 65535.");
+            return;
+        }
+
+        new Thread(() -> {
+            try {
+                PrivateChatService svc = ensureService();
+                if (!svc.isRunning()) {
+                    svc.start(); // outbound connect requires a running service
+                }
+                SSLSocket socket = svc.connectToPeer(host, port);
+                runOnFxThread(() -> setConnectionStatus(
+                        "TLS channel open to " + host + ":" + port
+                                + " — peer identity NOT verified (trust policy pending)"));
+            } catch (Exception e) {
+                runOnFxThread(() -> {
+                    setConnectionStatus("Connection failed");
+                    showAlert("Connection failed",
+                            "Could not establish a TLS connection to " + host + ":" + port
+                                    + ".\n" + safeMessage(e));
+                });
+            }
+        }, "PrivateChat-ManualConnect").start();
     }
 
     // ------------------------------------------------------------------
@@ -88,6 +205,11 @@ public class PrivateChatController implements Initializable {
 
     @FXML
     private void handleSend() {
+        // The Enter-key filter can invoke this even while the Send button is
+        // disabled; never echo locally while sending is unavailable.
+        if (sendButton.isDisabled()) {
+            return;
+        }
         String text = messageInput.getText();
         if (text == null || text.isBlank()) {
             return;
@@ -117,8 +239,93 @@ public class PrivateChatController implements Initializable {
             return;
         }
 
-        // Selection only — no upload or transmission happens here.
-        selectedFileLabel.setText(file.getName() + " (" + formatSize(size) + ") — ready to send");
+        // Selection only — no upload or transmission happens here, and the
+        // private transfer protocol is not yet approved.
+        selectedFileLabel.setText(file.getName() + " (" + formatSize(size)
+                + ") — selected; transfer not available yet");
+    }
+
+    // ------------------------------------------------------------------
+    // Service listener — all callbacks marshalled to the FX thread
+    // ------------------------------------------------------------------
+
+    private synchronized PrivateChatService ensureService() throws IOException {
+        PrivateChatService svc = service;
+        if (svc == null) {
+            svc = serviceProvider.getObject();
+            if (!listenerRegistered) {
+                installServiceListener(svc);
+                listenerRegistered = true;
+            }
+            service = svc;
+        }
+        return svc;
+    }
+
+    private void installServiceListener(PrivateChatService svc) {
+        svc.setListener(new PrivateChatService.Listener() {
+            @Override public void onConnectionOpened(SSLSocket socket) {
+                String endpoint = socket.getInetAddress().getHostAddress() + ":" + socket.getPort();
+                runOnFxThread(() -> setConnectionStatus(
+                        "Connected to " + endpoint
+                                + " — TLS channel open; peer identity NOT verified"));
+            }
+
+            @Override public void onConnectionClosed(SSLSocket socket) {
+                runOnFxThread(() -> setConnectionStatus("Connection closed"));
+            }
+
+            @Override public void onTransferInit(SSLSocket socket, PrivateFrame frame) {
+                String meta = "type=" + frame.getTransferType()
+                        + ", declaredSize=" + frame.getFileSizeBytes() + " bytes";
+                runOnFxThread(() -> setConnectionStatus("Incoming transfer: " + meta));
+            }
+
+            @Override public void onDataChunk(SSLSocket socket, PrivateFrame frame) {
+                runOnFxThread(() -> appendStatusNote(
+                        "Encrypted payload chunk received (seq " + frame.getSequenceNumber() + ")"));
+            }
+
+            @Override public void onTransferAck(SSLSocket socket, PrivateFrame frame) {
+                runOnFxThread(() -> setConnectionStatus(
+                        "Transfer ACK received: " + frame.getStatus()));
+            }
+
+            @Override public void onTransferComplete(SSLSocket socket, PrivateFrame initFrame,
+                                                   long totalBytes) {
+                runOnFxThread(() -> setConnectionStatus(
+                        "Transfer finished — " + totalBytes
+                                + " encrypted payload bytes observed (not plaintext)"));
+            }
+
+            @Override public void onProtocolError(SSLSocket socket, String reason) {
+                runOnFxThread(() -> {
+                    setConnectionStatus("Protocol error");
+                    appendStatusNote("Protocol error: " + reason);
+                });
+            }
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Status helpers (FX thread)
+    // ------------------------------------------------------------------
+
+    private void updateListenerStatus(String text) {
+        runOnFxThread(() -> {
+            listenerStatusLabel.setText(text);
+            startListenerButton.setDisable(service != null && service.isRunning());
+            stopListenerButton.setDisable(service == null || !service.isRunning());
+        });
+    }
+
+    private void appendStatusNote(String text) {
+        String current = connectionStatusLabel.getText();
+        connectionStatusLabel.setText(current + " | " + text);
+    }
+
+    private void setConnectionStatus(String status) {
+        connectionStatusLabel.setText(status);
     }
 
     // ------------------------------------------------------------------
@@ -129,8 +336,8 @@ public class PrivateChatController implements Initializable {
         runOnFxThread(() -> peerNameLabel.setText(name));
     }
 
-    public void setConnectionStatus(String status) {
-        runOnFxThread(() -> connectionStatusLabel.setText(status));
+    public void setConnectionStatusPublic(String status) {
+        runOnFxThread(() -> setConnectionStatus(status));
     }
 
     public void setTlsStatus(String status) {
@@ -176,7 +383,6 @@ public class PrivateChatController implements Initializable {
 
         HBox row = new HBox(bubbleBox);
         row.setAlignment(isLocal ? Pos.CENTER_RIGHT : Pos.CENTER_LEFT);
-        row.getStyleClass().add("message-row");
         HBox.setHgrow(row, Priority.ALWAYS);
 
         messagesContainer.getChildren().add(row);
@@ -204,6 +410,11 @@ public class PrivateChatController implements Initializable {
             alert.initOwner(owner);
         }
         alert.showAndWait();
+    }
+
+    private static String safeMessage(Exception e) {
+        String msg = e.getMessage();
+        return (msg == null || msg.isBlank()) ? e.getClass().getSimpleName() : msg;
     }
 
     private static String formatSize(long bytes) {

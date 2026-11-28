@@ -5,6 +5,7 @@
 <?import javafx.scene.control.Label?>
 <?import javafx.scene.control.ScrollPane?>
 <?import javafx.scene.control.TextArea?>
+<?import javafx.scene.control.TextField?>
 <?import javafx.scene.layout.BorderPane?>
 <?import javafx.scene.layout.HBox?>
 <?import javafx.scene.layout.Priority?>
@@ -109,6 +110,51 @@
 
                 <Label text="Maximum file size: 25 MB"
                        style="-fx-text-fill: #9e9e9e; -fx-font-size: 11px;"/>
+            </HBox>
+
+            <!-- Private TLS listener controls (Member 4 transport) -->
+            <HBox alignment="CENTER_LEFT" spacing="10.0">
+                <Label text="TLS Listener:"
+                       style="-fx-text-fill: #616161; -fx-font-size: 12px;"/>
+
+                <Button fx:id="startListenerButton"
+                        text="Start"
+                        onAction="#handleStartListener"
+                        style="-fx-background-color: #7e57c2; -fx-text-fill: white; -fx-background-radius: 8; -fx-border-radius: 8; -fx-cursor: hand;"/>
+
+                <Button fx:id="stopListenerButton"
+                        text="Stop"
+                        onAction="#handleStopListener"
+                        disable="true"
+                        style="-fx-background-color: #eeeeee; -fx-text-fill: #616161; -fx-border-color: #bdbdbd; -fx-border-radius: 8; -fx-background-radius: 8; -fx-border-width: 1; -fx-cursor: hand;"/>
+
+                <Label fx:id="listenerStatusLabel"
+                       text="Stopped"
+                       style="-fx-text-fill: #9e9e9e; -fx-font-size: 11px;"/>
+            </HBox>
+
+            <!-- Manual connection test (temporary; PEER_LOOKUP pending) -->
+            <HBox alignment="CENTER_LEFT" spacing="8.0">
+                <Label text="Connect to:"
+                       style="-fx-text-fill: #616161; -fx-font-size: 12px;"/>
+
+                <TextField fx:id="hostField"
+                           promptText="Host IP"
+                           prefWidth="140.0"
+                           style="-fx-background-radius: 6; -fx-border-radius: 6;"/>
+
+                <TextField fx:id="portField"
+                           promptText="Port"
+                           prefWidth="70.0"
+                           style="-fx-background-radius: 6; -fx-border-radius: 6;"/>
+
+                <Button fx:id="connectButton"
+                        text="Connect"
+                        onAction="#handleConnect"
+                        style="-fx-background-color: transparent; -fx-text-fill: #7e57c2; -fx-border-color: #b39ddb; -fx-border-radius: 8; -fx-background-radius: 8; -fx-border-width: 1; -fx-cursor: hand;"/>
+
+                <Label text="(manual test only — peer lookup pending)"
+                       style="-fx-text-fill: #9e9e9e; -fx-font-size: 10px; -fx-font-style: italic;"/>
             </HBox>
         </VBox>
     </bottom>
