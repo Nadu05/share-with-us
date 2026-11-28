@@ -35,6 +35,10 @@
                        text="Private Conversation"
                        style="-fx-font-size: 18px; -fx-font-weight: bold; -fx-text-fill: #F8FAFC;"/>
 
+                <Label fx:id="presenceLabel"
+                       text="Presence: none selected"
+                       style="-fx-text-fill: #64748B; -fx-font-size: 11px;"/>
+
                 <Label text="Direct P2P"
                        style="-fx-background-color: #1D4ED8; -fx-text-fill: white; -fx-font-size: 11px; -fx-font-weight: bold; -fx-background-radius: 10; -fx-padding: 3 10;"/>
 

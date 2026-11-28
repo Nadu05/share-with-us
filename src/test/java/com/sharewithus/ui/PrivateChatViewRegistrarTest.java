@@ -41,6 +41,19 @@ class PrivateChatViewRegistrarTest {
     @TempDir
     Path tempDir;
 
+    /** Controllable PresenceService stub for deterministic presence tests. */
+    private static final class StubPresenceService
+            extends com.sharewithus.discovery.PresenceService {
+        private volatile com.sharewithus.discovery.model.PeerStatus status;
+        StubPresenceService(AppProperties props) { super(props); }
+        void setStatus(com.sharewithus.discovery.model.PeerStatus s) { status = s; }
+        @Override public java.util.Optional<com.sharewithus.discovery.model.PeerStatus> getPeerStatus(String userId) {
+            return java.util.Optional.ofNullable(status);
+        }
+    }
+
+    private StubPresenceService presenceStub;
+
     /** Minimal ShellHost capturing the registered view factory. */
     private static final class FakeShellHost implements ShellHost {
         final Map<ShellSection, Supplier<Parent>> views = new HashMap<>();
@@ -79,6 +92,8 @@ class PrivateChatViewRegistrarTest {
                     @Override public void addSessionListener(java.util.function.Consumer<java.util.Optional<com.sharewithus.common.UserSession>> l) { }
                     @Override public void removeSessionListener(java.util.function.Consumer<java.util.Optional<com.sharewithus.common.UserSession>> l) { }
                 });
+        presenceStub = new StubPresenceService(props);
+        ctx.getBeanFactory().registerSingleton("presenceService", presenceStub);
         ctx.refresh();
         return ctx;
     }
@@ -227,5 +242,60 @@ class PrivateChatViewRegistrarTest {
             }
         }
         return null;
+    }
+
+    @Test
+    @DisplayName("setRecipient shows honest presence states from Member 1 PresenceService")
+    void setRecipient_presenceStates() throws Exception {
+        FakeShellHost host = new FakeShellHost();
+        try (AnnotationConfigApplicationContext ctx = minimalContext()) {
+            new PrivateChatViewRegistrar(host, ctx);
+            Supplier<Parent> factory = host.views.get(ShellSection.DIRECT_CHATS);
+
+            AtomicReference<Object> ctrlRef = new AtomicReference<>();
+            onFxThread(() -> {
+                try {
+                    javafx.fxml.FXMLLoader loader = new javafx.fxml.FXMLLoader(
+                            getClass().getResource("/fxml/PrivateChatView.fxml"));
+                    loader.setControllerFactory(ctx::getBean);
+                    loader.load();
+                    ctrlRef.set(loader.getController());
+                } catch (java.io.IOException e) {
+                    throw new IllegalStateException(e);
+                }
+                return null;
+            });
+            PrivateChatController controller = (PrivateChatController) ctrlRef.get();
+            java.lang.reflect.Field presenceField =
+                    PrivateChatController.class.getDeclaredField("presenceLabel");
+            presenceField.setAccessible(true);
+            javafx.scene.control.Label presenceLabel =
+                    (javafx.scene.control.Label) presenceField.get(controller);
+
+            // No recipient yet.
+            onFxThread(() -> { controller.setRecipient(null, null); return null; });
+            assertThat(presenceLabel.getText()).isEqualTo("Presence: none selected");
+
+            // Online peer: presence reflects discovery only.
+            presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
+                    "peer-1", "Alice", "192.168.1.10", 5000, 5001, 8080, true, 1L));
+            onFxThread(() -> { controller.setRecipient("peer-1", "Alice"); return null; });
+            assertThat(presenceLabel.getText()).contains("online");
+            assertThat(presenceLabel.getText()).contains("not a verified connection");
+
+            // Peer goes offline while view is open.
+            presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
+                    "peer-1", "Alice", "192.168.1.10", 5000, 5001, 8080, false, 2L));
+            onFxThread(() -> { controller.refreshPresenceForTest(); return null; });
+            assertThat(presenceLabel.getText()).isEqualTo("Presence: offline");
+
+            // Unknown peer.
+            presenceStub.setStatus(null);
+            onFxThread(() -> { controller.refreshPresenceForTest(); return null; });
+            assertThat(presenceLabel.getText()).isEqualTo("Presence: unknown");
+
+            // Dispose removes the presence listener; service untouched.
+            controller.dispose();
+        }
     }
 }

@@ -2,6 +2,8 @@ package com.sharewithus.ui;
 
 import com.sharewithus.common.SessionProvider;
 import com.sharewithus.common.UserSession;
+import com.sharewithus.discovery.PresenceService;
+import com.sharewithus.discovery.model.PeerStatus;
 import com.sharewithus.transfer.PrivateChatService;
 import com.sharewithus.transfer.PrivateFrame;
 import javafx.application.Platform;
@@ -66,18 +68,27 @@ public class PrivateChatController implements Initializable {
 
     private final ObjectProvider<PrivateChatService> serviceProvider;
     private final ObjectProvider<SessionProvider> sessionProvider;
+    private final ObjectProvider<PresenceService> presenceProvider;
     private volatile PrivateChatService service;
     private volatile PrivateChatService.Listener installedListener;
     private volatile boolean listenerRegistered = false;
+    private volatile PresenceService presenceService;
+    private volatile Runnable installedPresenceListener;
+    private volatile String recipientUserId;
 
     public PrivateChatController(ObjectProvider<PrivateChatService> serviceProvider,
-                                 ObjectProvider<SessionProvider> sessionProvider) {
+                                 ObjectProvider<SessionProvider> sessionProvider,
+                                 ObjectProvider<PresenceService> presenceProvider) {
         this.serviceProvider = serviceProvider;
         this.sessionProvider = sessionProvider;
+        this.presenceProvider = presenceProvider;
     }
 
     @FXML
     private Label peerNameLabel;
+
+    @FXML
+    private Label presenceLabel;
 
     @FXML
     private Label connectionStatusLabel;
@@ -156,6 +167,73 @@ public class PrivateChatController implements Initializable {
         sessionProvider.ifAvailable(sp -> sp.getCurrentUser().ifPresentOrElse(
                 user -> senderLabel.setText("You: " + displayName(user)),
                 () -> senderLabel.setText("Not signed in")));
+    }
+
+    /**
+     * Selects the private-chat recipient. Intended to be called by the
+     * Member 5 navigation/member-selection integration once that contract
+     * exists; safe to call with {@code null} to clear the selection.
+     *
+     * <p>Presence reflects Member 1 discovery heartbeats only — it does NOT
+     * prove a TLS connection, a known endpoint, or verified identity.</p>
+     */
+    public void setRecipient(String userId, String displayName) {
+        recipientUserId = (userId == null || userId.isBlank()) ? null : userId.trim();
+        runOnFxThread(() -> {
+            peerNameLabel.setText(displayName != null && !displayName.isBlank()
+                    ? displayName : (recipientUserId != null ? recipientUserId : "Private Conversation"));
+            refreshPresence();
+        });
+    }
+
+    private void refreshPresence() {
+        String userId = recipientUserId;
+        if (userId == null) {
+            presenceLabel.setText("Presence: none selected");
+            presenceLabel.setStyle("-fx-text-fill: #64748B; -fx-font-size: 11px;");
+            return;
+        }
+        PresenceService ps = presenceProvider.getIfAvailable();
+        if (ps == null) {
+            presenceLabel.setText("Presence: unavailable");
+            return;
+        }
+        if (presenceService != ps) {
+            // (Re)bind once per service instance; listener identity is kept
+            // so dispose() can remove exactly what we registered.
+            if (installedPresenceListener != null && presenceService != null) {
+                presenceService.removePresenceListener(installedPresenceListener);
+            }
+            presenceService = ps;
+            installedPresenceListener = this::refreshPresence;
+            ps.addPresenceListener(installedPresenceListener);
+        }
+        ps.getPeerStatus(userId).ifPresentOrElse(
+                peer -> {
+                    if (peer.online()) {
+                        presenceLabel.setText("Presence: online (discovery) — not a verified connection");
+                        presenceLabel.setStyle("-fx-text-fill: #22C55E; -fx-font-size: 11px;");
+                        // Prefill the manual test fields with the real
+                        // discovered endpoint — the user still must click
+                        // Connect; nothing auto-connects.
+                        hostField.setText(peer.ip());
+                        portField.setText(String.valueOf(peer.tlsPort()));
+                    } else {
+                        presenceLabel.setText("Presence: offline");
+                        presenceLabel.setStyle("-fx-text-fill: #EF4444; -fx-font-size: 11px;");
+                        hostField.clear();
+                        portField.clear();
+                    }
+                },
+                () -> {
+                    presenceLabel.setText("Presence: unknown");
+                    presenceLabel.setStyle("-fx-text-fill: #F59E0B; -fx-font-size: 11px;");
+                });
+    }
+
+    /** Test hook: re-evaluates presence; must be called on the FX thread. */
+    void refreshPresenceForTest() {
+        refreshPresence();
     }
 
     private static String displayName(UserSession user) {
@@ -362,6 +440,13 @@ public class PrivateChatController implements Initializable {
             svc.removeListener(listener);
         }
         installedListener = null;
+        PresenceService ps = presenceService;
+        Runnable pl = installedPresenceListener;
+        if (ps != null && pl != null) {
+            ps.removePresenceListener(pl);
+        }
+        installedPresenceListener = null;
+        presenceService = null;
     }
 
     // ------------------------------------------------------------------
