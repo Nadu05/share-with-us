@@ -66,5 +66,6 @@ class ShellAndLifecycleTests {
         assertThat(getClass().getResource("/styles/theme.css")).isNotNull();
         assertThat(getClass().getResource("/fxml/AuthView.fxml")).isNotNull();
         assertThat(getClass().getResource("/fxml/MainWindow.fxml")).isNotNull();
+        assertThat(getClass().getResource("/fxml/SavedAreaView.fxml")).isNotNull();
     }
 }

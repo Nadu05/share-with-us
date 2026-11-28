@@ -315,6 +315,60 @@
     -fx-font-size: 12px;
 }
 
+/* Saved Area list */
+.saved-area-list {
+    -fx-background-color: transparent;
+    -fx-background-insets: 0;
+    -fx-border-width: 0;
+}
+
+.saved-area-list .list-cell {
+    -fx-background-color: transparent;
+    -fx-padding: 0;
+}
+
+.saved-area-list .list-cell:filled:selected {
+    -fx-background-color: transparent;
+}
+
+.saved-area-list .list-cell:filled:hover {
+    -fx-background-color: rgba(51, 65, 85, 0.35);
+    -fx-background-radius: 8px;
+}
+
+.saved-item-row {
+    -fx-background-color: -bg-surface;
+    -fx-border-color: -border-subtle;
+    -fx-border-width: 1px;
+    -fx-background-radius: 8px;
+    -fx-border-radius: 8px;
+    -fx-padding: 10px 12px;
+}
+
+.type-badge-msg {
+    -fx-background-color: rgba(34, 197, 94, 0.15);
+    -fx-border-color: rgba(34, 197, 94, 0.4);
+    -fx-border-width: 1px;
+    -fx-background-radius: 5px;
+    -fx-border-radius: 5px;
+    -fx-padding: 2px 6px;
+    -fx-text-fill: -status-online;
+    -fx-font-size: 10px;
+    -fx-font-weight: bold;
+}
+
+.type-badge-file {
+    -fx-background-color: rgba(59, 130, 246, 0.15);
+    -fx-border-color: rgba(59, 130, 246, 0.4);
+    -fx-border-width: 1px;
+    -fx-background-radius: 5px;
+    -fx-border-radius: 5px;
+    -fx-padding: 2px 6px;
+    -fx-text-fill: #93C5FD;
+    -fx-font-size: 10px;
+    -fx-font-weight: bold;
+}
+
 /* Avatar */
 .avatar-circle {
     -fx-background-color: -accent-primary;

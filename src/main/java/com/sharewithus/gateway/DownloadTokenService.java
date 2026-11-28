@@ -61,6 +61,11 @@ public class DownloadTokenService {
         return persistToken(DownloadToken.TargetType.FILE_RECORD, fileId, createdByUserId);
     }
 
+    /** LAN IP advertised inside generated download URLs (site-local IPv4, else 127.0.0.1). */
+    public String resolveAdvertisedHost() {
+        return lanAddressResolver.resolveHostAddress();
+    }
+
     public String buildDownloadUrl(DownloadToken token) {
         return buildDownloadUrl(token.getToken(), lanAddressResolver.resolveHostAddress(), appProperties.getPorts().getHttp());
     }

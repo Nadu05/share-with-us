@@ -188,7 +188,7 @@ public class MainWindowController {
             case DISCOVERY -> "Member 1 mounts DiscoveryView.fxml here via ShellHost.registerView(DISCOVERY, ...).";
             case ACTIVE_ROOMS -> "Members 2 & 3 mount GroupChatView.fxml here via ShellHost.registerView(ACTIVE_ROOMS, ...).";
             case DIRECT_CHATS -> "Member 4 mounts PrivateChatView.fxml here via ShellHost.registerView(DIRECT_CHATS, ...).";
-            case SAVED_AREA -> "Member 5 Stage 3 mounts SavedAreaView.fxml here.";
+            case SAVED_AREA -> "SavedAreaView failed to register. Check the application log.";
         };
 
         Label detail = new Label(ownerHint);
