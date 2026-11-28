@@ -1,0 +1,226 @@
+package com.sharewithus.transfer;
+
+import com.sharewithus.crypto.CryptoHelper;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.GeneralSecurityException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class PrivateFileTransferTest {
+
+    private static final long MAX = 26_214_400L;
+
+    @TempDir
+    Path tempDir;
+
+    private CryptoHelper cryptoHelper;
+
+    @BeforeEach
+    void setUp() {
+        cryptoHelper = new CryptoHelper();
+    }
+
+    private static Path writeFile(Path dir, String name, byte[] data) throws IOException {
+        Path p = dir.resolve(name);
+        Files.write(p, data);
+        return p;
+    }
+
+    private static byte[] sampleData(int size) {
+        byte[] d = new byte[size];
+        java.util.Arrays.fill(d, (byte) 'a');
+        return d;
+    }
+
+    // ---------------- Chunking ----------------
+
+    @Test
+    @DisplayName("forEachChunk streams file in bounded sequential chunks")
+    void chunking_streamsSequentially() throws Exception {
+        Path f = writeFile(tempDir, "in.bin", sampleData(PrivateFileTransfer.CHUNK_SIZE_BYTES * 2 + 100));
+        List<Integer> seqs = new ArrayList<>();
+        List<Integer> lens = new ArrayList<>();
+        AtomicInteger total = new AtomicInteger();
+
+        PrivateFileTransfer.forEachChunk(f, PrivateFileTransfer.CHUNK_SIZE_BYTES,
+                (chunk, seq, len) -> {
+                    seqs.add(seq);
+                    lens.add(len);
+                    total.addAndGet(len);
+                });
+
+        assertThat(seqs).containsExactly(0, 1, 2);
+        assertThat(lens).containsExactly(
+                PrivateFileTransfer.CHUNK_SIZE_BYTES,
+                PrivateFileTransfer.CHUNK_SIZE_BYTES, 100);
+        assertThat(total.get()).isEqualTo(Files.size(f));
+    }
+
+    @Test
+    @DisplayName("empty file yields zero chunks")
+    void chunking_emptyFile() throws Exception {
+        Path f = writeFile(tempDir, "empty.bin", new byte[0]);
+        AtomicInteger count = new AtomicInteger();
+        PrivateFileTransfer.forEachChunk(f, 1024, (c, s, l) -> count.incrementAndGet());
+        assertThat(count.get()).isZero();
+    }
+
+    // ---------------- Filename safety ----------------
+
+    @Test
+    @DisplayName("sanitizeFileName strips paths and rejects traversal")
+    void sanitizeFileName_cases() {
+        assertThat(PrivateFileTransfer.sanitizeFileName("a/b/c.txt")).isEqualTo("c.txt");
+        // Basename extraction keeps the result inside the target dir.
+        assertThat(PrivateFileTransfer.sanitizeFileName("..\\evil.txt")).isEqualTo("evil.txt");
+        assertThat(PrivateFileTransfer.sanitizeFileName("../evil.txt")).isEqualTo("evil.txt");
+        assertThat(PrivateFileTransfer.sanitizeFileName("..")).isNull();
+        assertThat(PrivateFileTransfer.sanitizeFileName(".")).isNull();
+        assertThat(PrivateFileTransfer.sanitizeFileName("C:\\x")).isEqualTo("x");
+        assertThat(PrivateFileTransfer.sanitizeFileName("")).isNull();
+        assertThat(PrivateFileTransfer.sanitizeFileName(null)).isNull();
+        assertThat(PrivateFileTransfer.sanitizeFileName("  ok.txt  ")).isEqualTo("ok.txt");
+    }
+
+    // ---------------- Reassembly ----------------
+
+    private PrivateFileTransfer.Reassembler beginOk(Path dir, Path src, String name)
+            throws Exception {
+        String sha = cryptoHelper.computeSha256(Files.readAllBytes(src));
+        return PrivateFileTransfer.Reassembler.begin(dir, name, Files.size(src), sha, MAX);
+    }
+
+    @Test
+    @DisplayName("reassembly round-trip verifies SHA-256 and publishes file")
+    void reassembly_roundTrip() throws Exception {
+        Path src = writeFile(tempDir, "doc.pdf", sampleData(100_000));
+        Path outDir = tempDir.resolve("out");
+        PrivateFileTransfer.Reassembler r = beginOk(outDir, src, "doc.pdf");
+
+        byte[] data = Files.readAllBytes(src);
+        int off = 0, seq = 0;
+        while (off < data.length) {
+            int len = Math.min(4096, data.length - off);
+            r.acceptChunk(seq++, java.util.Arrays.copyOfRange(data, off, off + len));
+            off += len;
+        }
+        Path fin = r.complete();
+        assertThat(fin).isEqualTo(outDir.resolve("doc.pdf"));
+        assertThat(Files.readAllBytes(fin)).isEqualTo(data);
+    }
+
+    @Test
+    @DisplayName("corrupted plaintext fails SHA-256 verification and cleans temp")
+    void reassembly_corruptionFails() throws Exception {
+        Path src = writeFile(tempDir, "f.bin", sampleData(10_000));
+        Path outDir = tempDir.resolve("out");
+        PrivateFileTransfer.Reassembler r = beginOk(outDir, src, "f.bin");
+
+        byte[] data = Files.readAllBytes(src);
+        data[5000] ^= 0x55; // corrupt one byte
+        r.acceptChunk(0, data);
+
+        assertThatThrownBy(r::complete)
+                .isInstanceOf(GeneralSecurityException.class)
+                .hasMessageContaining("SHA-256");
+        r.abort();
+        // Temp file removed; no final file.
+        assertThat(Files.list(outDir).count()).isZero();
+    }
+
+    @Test
+    @DisplayName("out-of-order and duplicate chunks are rejected")
+    void reassembly_sequenceEnforced() throws Exception {
+        Path src = writeFile(tempDir, "f.bin", sampleData(5000));
+        Path outDir = tempDir.resolve("out");
+        PrivateFileTransfer.Reassembler r = beginOk(outDir, src, "f.bin");
+
+        assertThatThrownBy(() -> r.acceptChunk(1, new byte[]{1}))
+                .isInstanceOf(GeneralSecurityException.class);
+        r.acceptChunk(0, new byte[]{1, 2});
+        assertThatThrownBy(() -> r.acceptChunk(0, new byte[]{3}))
+                .isInstanceOf(GeneralSecurityException.class);
+        r.abort();
+    }
+
+    @Test
+    @DisplayName("declared size over 25 MB is rejected")
+    void reassembly_oversizeRejected() {
+        assertThatThrownBy(() -> PrivateFileTransfer.Reassembler.begin(
+                tempDir.resolve("o"), "big.bin", MAX + 1, "0".repeat(64), MAX))
+                .isInstanceOf(GeneralSecurityException.class);
+    }
+
+    @Test
+    @DisplayName("unsafe names are rejected; traversal names are contained by sanitization")
+    void reassembly_nameSafety() throws Exception {
+        // Names that cannot be sanitized to a safe component are rejected.
+        assertThatThrownBy(() -> PrivateFileTransfer.Reassembler.begin(
+                tempDir.resolve("o"), "..", 10, "0".repeat(64), MAX))
+                .isInstanceOf(GeneralSecurityException.class);
+        assertThatThrownBy(() -> PrivateFileTransfer.Reassembler.begin(
+                tempDir.resolve("o"), "C:evil.dll", 10, "0".repeat(64), MAX))
+                .isInstanceOf(GeneralSecurityException.class);
+
+        // "../evil.txt" sanitizes to "evil.txt" and lands inside targetDir.
+        Path outDir = tempDir.resolve("out");
+        PrivateFileTransfer.Reassembler r = beginOk(outDir, writeFile(tempDir, "e.bin", sampleData(50)),
+                "../evil.txt");
+        r.acceptChunk(0, Files.readAllBytes(tempDir.resolve("e.bin")));
+        assertThat(r.complete()).isEqualTo(outDir.resolve("evil.txt"));
+    }
+
+    @Test
+    @DisplayName("incomplete transfer cannot complete and abort cleans up")
+    void reassembly_incompleteAborted() throws Exception {
+        Path src = writeFile(tempDir, "part.bin", sampleData(8000));
+        Path outDir = tempDir.resolve("out");
+        PrivateFileTransfer.Reassembler r = beginOk(outDir, src, "part.bin");
+        r.acceptChunk(0, new byte[4000]);
+
+        assertThatThrownBy(r::complete)
+                .isInstanceOf(GeneralSecurityException.class)
+                .hasMessageContaining("Incomplete");
+        r.abort();
+        assertThat(Files.list(outDir).count()).isZero();
+    }
+
+    @Test
+    @DisplayName("existing final file is never overwritten")
+    void reassembly_noOverwrite() throws Exception {
+        Path src = writeFile(tempDir, "dup.bin", sampleData(5000));
+        Path outDir = tempDir.resolve("out");
+        Files.createDirectories(outDir);
+        Files.write(outDir.resolve("dup.bin"), "preexisting".getBytes());
+
+        PrivateFileTransfer.Reassembler r = beginOk(outDir, src, "dup.bin");
+        r.acceptChunk(0, Files.readAllBytes(src));
+        assertThatThrownBy(r::complete).isInstanceOf(IOException.class);
+        r.abort();
+        assertThat(new String(Files.readAllBytes(outDir.resolve("dup.bin"))))
+                .isEqualTo("preexisting");
+    }
+
+    @Test
+    @DisplayName("chunks exceeding declared size are rejected")
+    void reassembly_sizeOverflowRejected() throws Exception {
+        Path src = writeFile(tempDir, "s.bin", sampleData(100));
+        Path outDir = tempDir.resolve("out");
+        PrivateFileTransfer.Reassembler r = beginOk(outDir, src, "s.bin");
+        assertThatThrownBy(() -> r.acceptChunk(0, new byte[101]))
+                .isInstanceOf(GeneralSecurityException.class);
+        r.abort();
+    }
+}

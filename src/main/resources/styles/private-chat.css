@@ -1,0 +1,81 @@
+.private-chat-view {
+    -fx-background-color: #0F172A;
+    -fx-font-family: "Inter", "Segoe UI", system-ui, sans-serif;
+}
+
+.private-chat-view .private-chat-feed {
+    -fx-background: #0F172A;
+    -fx-background-color: #0F172A;
+    -fx-border-color: transparent;
+    -fx-background-insets: 0;
+    -fx-padding: 0;
+}
+
+.private-chat-view .private-chat-feed > .viewport {
+    -fx-background-color: #0F172A;
+}
+
+.private-chat-view .private-chat-input {
+    -fx-control-inner-background: #0F172A;
+    -fx-background-color: #0F172A;
+    -fx-text-fill: #F8FAFC;
+    -fx-prompt-text-fill: #94A3B8;
+    -fx-background-radius: 8px;
+    -fx-border-color: #334155;
+    -fx-border-radius: 8px;
+    -fx-border-width: 1px;
+    -fx-padding: 7px 10px;
+}
+
+.private-chat-view .private-chat-input .content {
+    -fx-background-color: #0F172A;
+}
+
+.private-chat-view .private-chat-input .scroll-pane,
+.private-chat-view .private-chat-input .viewport {
+    -fx-background-color: #0F172A;
+}
+
+.private-chat-view .private-chat-composer {
+    -fx-background-color: #1E293B;
+    -fx-border-color: #334155;
+    -fx-border-width: 1px;
+    -fx-background-radius: 8px;
+    -fx-border-radius: 8px;
+}
+
+.private-chat-view .private-chat-status-pending {
+    -fx-background-color: rgba(245, 158, 11, 0.12);
+    -fx-border-color: rgba(245, 158, 11, 0.35);
+    -fx-border-width: 1px;
+    -fx-text-fill: #F59E0B;
+    -fx-background-radius: 999px;
+    -fx-border-radius: 999px;
+    -fx-padding: 4px 10px;
+    -fx-font-size: 11px;
+    -fx-font-weight: bold;
+}
+
+.private-chat-view .private-chat-status-connected {
+    -fx-background-color: rgba(34, 197, 94, 0.12);
+    -fx-border-color: rgba(34, 197, 94, 0.35);
+    -fx-border-width: 1px;
+    -fx-text-fill: #22C55E;
+    -fx-background-radius: 999px;
+    -fx-border-radius: 999px;
+    -fx-padding: 4px 10px;
+    -fx-font-size: 11px;
+    -fx-font-weight: bold;
+}
+
+.private-chat-view .private-chat-status-disconnected {
+    -fx-background-color: rgba(239, 68, 68, 0.12);
+    -fx-border-color: rgba(239, 68, 68, 0.35);
+    -fx-border-width: 1px;
+    -fx-text-fill: #EF4444;
+    -fx-background-radius: 999px;
+    -fx-border-radius: 999px;
+    -fx-padding: 4px 10px;
+    -fx-font-size: 11px;
+    -fx-font-weight: bold;
+}
