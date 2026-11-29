@@ -69,6 +69,13 @@ public class GroupFileService implements DownloadFileResolver {
     private volatile BiPredicate<String, String> roomAuthorizationValidator; // (userId, roomId) -> allowed
     private volatile GroupFileTransport transport;
 
+    // Public constructor for testing stubs
+    public GroupFileService() {
+        this.fileRecordRepository = null;
+        this.storageService = null;
+        this.ioWorkerPool = null;
+    }
+
     @Autowired
     public GroupFileService(
             FileRecordRepository fileRecordRepository,

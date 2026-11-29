@@ -34,6 +34,11 @@ public interface FileRecordRepository extends JpaRepository<FileRecord, String> 
     List<FileRecord> findByUploadedAtBeforeAndRecipientIdIsNull(Instant cutoff);
 
     /**
+     * Find group files for a specific room uploaded before the cutoff timestamp.
+     */
+    List<FileRecord> findByRoomIdAndUploadedAtBeforeAndRecipientIdIsNull(String roomId, Instant cutoff);
+
+    /**
      * Find group files uploaded within the last 7 days for a room (used by ownership migration snapshot).
      */
     List<FileRecord> findByUploadedAtAfterAndRoomIdAndRecipientIdIsNull(Instant since, String roomId);
