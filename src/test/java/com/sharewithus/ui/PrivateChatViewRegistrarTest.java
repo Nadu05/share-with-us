@@ -21,6 +21,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -44,8 +45,23 @@ class PrivateChatViewRegistrarTest {
     private static final class StubPresenceService
             extends com.sharewithus.discovery.PresenceService {
         private volatile com.sharewithus.discovery.model.PeerStatus status;
+        private final CopyOnWriteArrayList<Runnable> listeners = new CopyOnWriteArrayList<>();
         StubPresenceService(AppProperties props) { super(props); }
-        void setStatus(com.sharewithus.discovery.model.PeerStatus s) { status = s; }
+        void setStatus(com.sharewithus.discovery.model.PeerStatus s) {
+            status = s;
+            listeners.forEach(Runnable::run);
+        }
+        int listenerCount() { return listeners.size(); }
+        @Override public void addPresenceListener(Runnable listener) {
+            super.addPresenceListener(listener);
+            if (listener != null) {
+                listeners.addIfAbsent(listener);
+            }
+        }
+        @Override public void removePresenceListener(Runnable listener) {
+            super.removePresenceListener(listener);
+            listeners.remove(listener);
+        }
         @Override public java.util.Optional<com.sharewithus.discovery.model.PeerStatus> getPeerStatus(String userId) {
             return java.util.Optional.ofNullable(status);
         }
@@ -290,12 +306,13 @@ class PrivateChatViewRegistrarTest {
             Supplier<Parent> factory = host.views.get(ShellSection.DIRECT_CHATS);
 
             AtomicReference<Object> ctrlRef = new AtomicReference<>();
+            AtomicReference<Parent> rootRef = new AtomicReference<>();
             onFxThread(() -> {
                 try {
                     javafx.fxml.FXMLLoader loader = new javafx.fxml.FXMLLoader(
                             getClass().getResource("/fxml/PrivateChatView.fxml"));
                     loader.setControllerFactory(ctx::getBean);
-                    loader.load();
+                    rootRef.set(loader.load());
                     ctrlRef.set(loader.getController());
                 } catch (java.io.IOException e) {
                     throw new IllegalStateException(e);
@@ -313,6 +330,10 @@ class PrivateChatViewRegistrarTest {
             endpointField.setAccessible(true);
             javafx.scene.control.Label endpointLabel =
                     (javafx.scene.control.Label) endpointField.get(controller);
+            java.util.concurrent.atomic.AtomicBoolean uiUpdatesOnFxThread =
+                    new java.util.concurrent.atomic.AtomicBoolean(true);
+            presenceLabel.textProperty().addListener((observable, oldText, newText) ->
+                    uiUpdatesOnFxThread.compareAndSet(true, Platform.isFxApplicationThread()));
 
             // No recipient yet — honest placeholder, never a fabricated endpoint.
             onFxThread(() -> { controller.setRecipient(null, null); return null; });
@@ -326,23 +347,43 @@ class PrivateChatViewRegistrarTest {
             onFxThread(() -> { controller.setRecipient("peer-1", "Alice"); return null; });
             assertThat(presenceLabel.getText()).contains("online");
             assertThat(presenceLabel.getText()).contains("not a verified connection");
-            assertThat(endpointLabel.getText()).isEqualTo("192.168.1.10:5001");
+            assertThat(endpointLabel.getText()).isEqualTo("Endpoint: 192.168.1.10:5001");
+            assertThat(presenceStub.listenerCount()).isEqualTo(1);
 
-            // Peer goes offline while view is open — stale endpoint cleared.
+            // Listener notifications arrive from the discovery thread and update controls on FX.
             presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
                     "peer-1", "Alice", "192.168.1.10", 5000, 5001, 8080, false, 2L));
-            onFxThread(() -> { controller.refreshPresenceForTest(); return null; });
+            onFxThread(() -> null);
             assertThat(presenceLabel.getText()).isEqualTo("Presence: offline");
             assertThat(endpointLabel.getText()).isEqualTo("Endpoint: unavailable");
 
-            // Unknown peer — endpoint stays honest.
-            presenceStub.setStatus(null);
-            onFxThread(() -> { controller.refreshPresenceForTest(); return null; });
-            assertThat(presenceLabel.getText()).isEqualTo("Presence: unknown");
+            // An online flag cannot expose an invalid endpoint.
+            presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
+                    "peer-1", "Alice", "not-an-ip", 5000, 70000, 8080, true, 3L));
+            onFxThread(() -> null);
+            assertThat(presenceLabel.getText()).contains("online");
             assertThat(endpointLabel.getText()).isEqualTo("Endpoint: unavailable");
 
-            // Dispose removes the presence listener; service untouched.
-            controller.dispose();
+            // No current presence data and changing recipients both clear prior endpoint data.
+            presenceStub.setStatus(null);
+            onFxThread(() -> null);
+            assertThat(presenceLabel.getText()).isEqualTo("Presence: unavailable");
+            assertThat(endpointLabel.getText()).isEqualTo("Endpoint: unavailable");
+            presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
+                    "peer-1", "Alice", "192.168.1.10", 5000, 5001, 8080, true, 4L));
+            onFxThread(() -> null);
+            onFxThread(() -> { controller.setRecipient("peer-2", "Bob"); return null; });
+            assertThat(presenceLabel.getText()).isEqualTo("Presence: unavailable");
+            assertThat(endpointLabel.getText()).isEqualTo("Endpoint: unavailable");
+            assertThat(uiUpdatesOnFxThread).isTrue();
+
+            // Detaching the view removes its listener without stopping the shared service.
+            onFxThread(() -> {
+                javafx.scene.Scene scene = new javafx.scene.Scene(rootRef.get());
+                scene.setRoot(new javafx.scene.Group());
+                return null;
+            });
+            assertThat(presenceStub.listenerCount()).isZero();
         }
     }
 

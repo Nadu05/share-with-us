@@ -21,6 +21,7 @@ import javafx.scene.control.TextArea;
 import javafx.scene.control.TextField;
 import javafx.scene.input.KeyCode;
 import javafx.scene.input.KeyEvent;
+import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.VBox;
@@ -34,6 +35,9 @@ import org.springframework.stereotype.Component;
 import javax.net.ssl.SSLSocket;
 import java.io.File;
 import java.io.IOException;
+import java.net.Inet6Address;
+import java.net.InetAddress;
+import java.net.UnknownHostException;
 import java.net.URL;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
@@ -80,8 +84,12 @@ public class PrivateChatController implements Initializable {
     private volatile PresenceService presenceService;
     private volatile Runnable installedPresenceListener;
     private volatile String recipientUserId;
+    private volatile boolean disposed;
     /** True while at least one TLS channel is open; guards badge downgrade on failed attempts. */
     volatile boolean tlsChannelOpen;
+
+    @FXML
+    private BorderPane privateChatRoot;
 
     public PrivateChatController(ObjectProvider<PrivateChatService> serviceProvider,
                                  ObjectProvider<SessionProvider> sessionProvider,
@@ -169,6 +177,13 @@ public class PrivateChatController implements Initializable {
 
     @Override
     public void initialize(URL location, ResourceBundle resources) {
+        if (privateChatRoot != null) {
+            privateChatRoot.sceneProperty().addListener((observable, oldScene, newScene) -> {
+                if (oldScene != null && newScene == null) {
+                    dispose();
+                }
+            });
+        }
         if (securityBadgeLabel != null) {
             securityBadgeLabel.setText("Direct P2P • Encryption Pending");
             applySecurityBadgeStyle("private-chat-status-pending");
@@ -228,7 +243,16 @@ public class PrivateChatController implements Initializable {
     }
 
     private void refreshPresence() {
+        if (disposed) {
+            return;
+        }
+        if (!Platform.isFxApplicationThread()) {
+            runOnFxThread(this::refreshPresence);
+            return;
+        }
+
         String userId = recipientUserId;
+        clearDiscoveredEndpoint();
         if (userId == null) {
             presenceLabel.setText("Presence: none selected");
             presenceLabel.setStyle("-fx-text-fill: #94A3B8; -fx-font-size: 11px;");
@@ -242,11 +266,8 @@ public class PrivateChatController implements Initializable {
         }
         PresenceService ps = presenceProvider.getIfAvailable();
         if (ps == null) {
-            presenceLabel.setText("Presence: unavailable");
-            presenceLabel.setStyle("-fx-text-fill: #94A3B8; -fx-font-size: 11px;");
-            if (peerEndpointLabel != null) {
-                peerEndpointLabel.setText("Endpoint: unavailable");
-            }
+            detachPresenceListener();
+            setPresenceUnavailable();
             if (peerPresenceDot != null) {
                 peerPresenceDot.setStyle("-fx-text-fill: #94A3B8; -fx-font-size: 10px;");
             }
@@ -259,56 +280,113 @@ public class PrivateChatController implements Initializable {
                 presenceService.removePresenceListener(installedPresenceListener);
             }
             presenceService = ps;
-            installedPresenceListener = this::refreshPresence;
+            installedPresenceListener = () -> runOnFxThread(this::refreshPresence);
             ps.addPresenceListener(installedPresenceListener);
         }
-        ps.getPeerStatus(userId).ifPresentOrElse(
-                peer -> {
-                    if (peer.online()) {
-                        presenceLabel.setText("Presence: online (discovery) — not a verified connection");
-                        presenceLabel.setStyle("-fx-text-fill: #34D399; -fx-font-size: 11px;");
-                        if (peerEndpointLabel != null) {
-                            peerEndpointLabel.setText(peer.ip() + ":" + peer.tlsPort());
-                        }
-                        if (peerPresenceDot != null) {
-                            peerPresenceDot.setStyle("-fx-text-fill: #34D399; -fx-font-size: 10px;");
-                        }
-                        // Prefill the manual test fields with the real
-                        // discovered endpoint — the user still must click
-                        // Connect; nothing auto-connects.
-                        if (hostField != null) {
-                            hostField.setText(peer.ip());
-                        }
-                        if (portField != null) {
-                            portField.setText(String.valueOf(peer.tlsPort()));
-                        }
-                    } else {
-                        presenceLabel.setText("Presence: offline");
-                        presenceLabel.setStyle("-fx-text-fill: #F87171; -fx-font-size: 11px;");
-                        if (peerPresenceDot != null) {
-                            peerPresenceDot.setStyle("-fx-text-fill: #F87171; -fx-font-size: 10px;");
-                        }
-                        if (peerEndpointLabel != null) {
-                            peerEndpointLabel.setText("Endpoint: unavailable");
-                        }
-                        if (hostField != null) {
-                            hostField.clear();
-                        }
-                        if (portField != null) {
-                            portField.clear();
-                        }
-                    }
-                },
-                () -> {
-                    presenceLabel.setText("Presence: unknown");
-                    presenceLabel.setStyle("-fx-text-fill: #FBBF24; -fx-font-size: 11px;");
-                    if (peerPresenceDot != null) {
-                        peerPresenceDot.setStyle("-fx-text-fill: #FBBF24; -fx-font-size: 10px;");
-                    }
-                    if (peerEndpointLabel != null) {
-                        peerEndpointLabel.setText("Endpoint: unavailable");
-                    }
-                });
+        PeerStatus peer = ps.getPeerStatus(userId).orElse(null);
+        if (peer == null || !userId.equals(peer.userId())) {
+            setPresenceUnavailable();
+            if (peerPresenceDot != null) {
+                peerPresenceDot.setStyle("-fx-text-fill: #94A3B8; -fx-font-size: 10px;");
+            }
+            return;
+        }
+        if (!peer.online()) {
+            presenceLabel.setText("Presence: offline");
+            presenceLabel.setStyle("-fx-text-fill: #F87171; -fx-font-size: 11px;");
+            if (peerPresenceDot != null) {
+                peerPresenceDot.setStyle("-fx-text-fill: #F87171; -fx-font-size: 10px;");
+            }
+            return;
+        }
+
+        presenceLabel.setText("Presence: online (discovery) — not a verified connection");
+        presenceLabel.setStyle("-fx-text-fill: #34D399; -fx-font-size: 11px;");
+        if (peerPresenceDot != null) {
+            peerPresenceDot.setStyle("-fx-text-fill: #34D399; -fx-font-size: 10px;");
+        }
+        if (hasValidEndpoint(peer)) {
+            String ip = peer.ip().trim();
+            String endpoint = (ip.contains(":") ? "[" + ip + "]" : ip) + ":" + peer.tlsPort();
+            if (peerEndpointLabel != null) {
+                peerEndpointLabel.setText("Endpoint: " + endpoint);
+            }
+            // Prefill only from a usable, current online snapshot. Nothing auto-connects.
+            if (hostField != null) {
+                hostField.setText(ip);
+            }
+            if (portField != null) {
+                portField.setText(String.valueOf(peer.tlsPort()));
+            }
+        }
+    }
+
+    private void clearDiscoveredEndpoint() {
+        if (peerEndpointLabel != null) {
+            peerEndpointLabel.setText("Endpoint: unavailable");
+        }
+        if (hostField != null) {
+            hostField.clear();
+        }
+        if (portField != null) {
+            portField.clear();
+        }
+    }
+
+    private void setPresenceUnavailable() {
+        presenceLabel.setText("Presence: unavailable");
+        presenceLabel.setStyle("-fx-text-fill: #94A3B8; -fx-font-size: 11px;");
+    }
+
+    private static boolean hasValidEndpoint(PeerStatus peer) {
+        if (peer.tlsPort() <= 0 || peer.tlsPort() > 65535
+                || peer.ip() == null || peer.ip().isBlank()
+                || !peer.ip().equals(peer.ip().trim())) {
+            return false;
+        }
+
+        String ip = peer.ip();
+        if (ip.indexOf(':') >= 0) {
+            try {
+                return InetAddress.getByName(ip) instanceof Inet6Address;
+            } catch (UnknownHostException ex) {
+                return false;
+            }
+        }
+
+        String[] octets = ip.split("\\.", -1);
+        if (octets.length != 4) {
+            return false;
+        }
+        for (String octet : octets) {
+            if (octet.isEmpty() || octet.length() > 3) {
+                return false;
+            }
+            for (int i = 0; i < octet.length(); i++) {
+                char digit = octet.charAt(i);
+                if (digit < '0' || digit > '9') {
+                    return false;
+                }
+            }
+            try {
+                if (Integer.parseInt(octet) > 255) {
+                    return false;
+                }
+            } catch (NumberFormatException ex) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void detachPresenceListener() {
+        PresenceService ps = presenceService;
+        Runnable listener = installedPresenceListener;
+        if (ps != null && listener != null) {
+            ps.removePresenceListener(listener);
+        }
+        installedPresenceListener = null;
+        presenceService = null;
     }
 
     /** Test hook: re-evaluates presence; must be called on the FX thread. */
@@ -643,19 +721,14 @@ public class PrivateChatController implements Initializable {
      * listener. Safe to call multiple times and from any thread.
      */
     public void dispose() {
+        disposed = true;
         PrivateChatService svc = service;
         PrivateChatService.Listener listener = installedListener;
         if (svc != null && listener != null) {
             svc.removeListener(listener);
         }
         installedListener = null;
-        PresenceService ps = presenceService;
-        Runnable pl = installedPresenceListener;
-        if (ps != null && pl != null) {
-            ps.removePresenceListener(pl);
-        }
-        installedPresenceListener = null;
-        presenceService = null;
+        detachPresenceListener();
     }
 
     // ------------------------------------------------------------------
