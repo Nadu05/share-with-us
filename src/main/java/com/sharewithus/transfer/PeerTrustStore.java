@@ -55,19 +55,31 @@ public final class PeerTrustStore {
     }
 
     public static String formatFingerprint(String fingerprint) {
-        String normalized = normalizeFingerprint(fingerprint);
-        return normalized.replaceAll("(?<=..)(?!$)", ":").toUpperCase(java.util.Locale.ROOT);
+    String normalized = normalizeFingerprint(fingerprint);
+    StringBuilder formatted = new StringBuilder();
+
+    for (int i = 0; i < normalized.length(); i += 2) {
+        if (i > 0) {
+            formatted.append(':');
+        }
+
+        formatted.append(normalized, i, i + 2);
     }
 
+    return formatted.toString().toUpperCase(java.util.Locale.ROOT);
+}
     public synchronized Optional<String> findFingerprint(String userId) {
         requireUserId(userId);
         return Optional.ofNullable(fingerprints.get(userId.trim()));
     }
 
     public synchronized boolean matches(String userId, String fingerprint) {
-        String expected = fingerprints.get(requireUserId(userId));
-        return expected != null && expected.equals(normalizeFingerprint(fingerprint));
-    }
+    String key = requireUserId(userId);
+    String normalized = normalizeFingerprint(fingerprint);
+
+    String expected = fingerprints.get(key);
+    return expected != null && expected.equals(normalized);
+}
 
     public synchronized void trust(String userId, String fingerprint) throws IOException {
         String key = requireUserId(userId);
