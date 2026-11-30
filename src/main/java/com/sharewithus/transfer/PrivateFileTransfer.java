@@ -144,9 +144,11 @@ public final class PrivateFileTransfer {
             if (safe == null) {
                 throw new GeneralSecurityException("Unsafe or empty file name: " + fileName);
             }
-            if (declaredSize <= 0 || declaredSize > maxFileSizeBytes) {
+            // Zero-byte files are valid: an empty payload has a well-defined
+            // SHA-256 (e3b0c442...) and completes with no DATA_CHUNK frames.
+            if (declaredSize < 0 || declaredSize > maxFileSizeBytes) {
                 throw new GeneralSecurityException("Declared file size " + declaredSize
-                        + " outside allowed range (1.." + maxFileSizeBytes + ")");
+                        + " outside allowed range (0.." + maxFileSizeBytes + ")");
             }
             if (sha256Hex == null || sha256Hex.length() != 64) {
                 throw new GeneralSecurityException("SHA-256 must be 64 hex characters");

@@ -171,7 +171,7 @@ public class PrivateTlsPeer {
                     break;
                 }
                 // Bound the handshake so stalled peers cannot hold worker threads forever.
-                clientSocket.setSoTimeout(HANDSHAKE_TIMEOUT_MS);
+                clientSocket.setSoTimeout(handshakeTimeoutMs());
                 clientSocket.setEnabledProtocols(ENABLED_PROTOCOLS);
                 activeSockets.add(clientSocket);
                 try {
@@ -191,6 +191,18 @@ public class PrivateTlsPeer {
                 log.debug("TLS accept loop encountered an I/O error", e);
             }
         }
+    }
+
+    private int handshakeTimeoutMs() {
+        return appProperties != null
+                ? (int) Math.max(1L, appProperties.getSecurity().getHandshakeTimeoutMs())
+                : HANDSHAKE_TIMEOUT_MS;
+    }
+
+    private int connectTimeoutMs() {
+        return appProperties != null
+                ? (int) Math.max(1L, appProperties.getSecurity().getConnectTimeoutMs())
+                : HANDSHAKE_TIMEOUT_MS;
     }
 
     private void handleIncomingConnection(SSLSocket socket) {
@@ -291,10 +303,13 @@ public class PrivateTlsPeer {
 
         try {
             SSLSocketFactory sf = sslContext.getSocketFactory();
-            socket = (SSLSocket) sf.createSocket(host, port);
+            socket = (SSLSocket) sf.createSocket();
             socket.setEnabledProtocols(ENABLED_PROTOCOLS);
+            // Finite, configurable TCP connect timeout instead of relying on
+            // the OS-level blocking connect.
+            socket.connect(new java.net.InetSocketAddress(host, port), connectTimeoutMs());
             // Bound the handshake; lifted on success so frame I/O is unbounded.
-            socket.setSoTimeout(HANDSHAKE_TIMEOUT_MS);
+            socket.setSoTimeout(handshakeTimeoutMs());
             socket.startHandshake();
             socket.setSoTimeout(0);
 

@@ -223,4 +223,26 @@ class PrivateFileTransferTest {
                 .isInstanceOf(GeneralSecurityException.class);
         r.abort();
     }
+
+    @Test
+    @DisplayName("zero-byte file reassembles and publishes with correct empty SHA-256")
+    void reassembly_emptyFile() throws Exception {
+        Path src = writeFile(tempDir, "empty.bin", new byte[0]);
+        String emptySha = cryptoHelper.computeSha256(new byte[0]);
+        Path outDir = tempDir.resolve("empty-out");
+
+        // Chunking emits nothing for an empty file — no infinite loop.
+        java.util.concurrent.atomic.AtomicInteger chunks =
+                new java.util.concurrent.atomic.AtomicInteger();
+        PrivateFileTransfer.forEachChunk(src, PrivateFileTransfer.CHUNK_SIZE_BYTES,
+                (chunk, seq, len) -> chunks.incrementAndGet());
+        assertThat(chunks.get()).isZero();
+
+        PrivateFileTransfer.Reassembler r = PrivateFileTransfer.Reassembler.begin(
+                outDir, "empty.bin", 0L, emptySha, 25L * 1024 * 1024);
+        Path published = r.complete(); // no acceptChunk calls needed
+        assertThat(Files.size(published)).isZero();
+        assertThat(cryptoHelper.computeSha256(Files.readAllBytes(published)))
+                .isEqualTo(emptySha);
+    }
 }

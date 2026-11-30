@@ -100,8 +100,20 @@ public class AppProperties {
 
     public static class Security {
         private String keystorePath = "./data/security/private-peer.p12";
+        /** TCP connect timeout for outbound private P2P connections (ms). */
+        private long connectTimeoutMs = 10_000;
+        /** TLS handshake timeout for inbound and outbound private connections (ms). */
+        private long handshakeTimeoutMs = 10_000;
+        /** Max idle time while a private file transfer is active before the connection fails (ms). */
+        private long transferTimeoutMs = 120_000;
 
         public String getKeystorePath() { return keystorePath; }
         public void setKeystorePath(String keystorePath) { this.keystorePath = keystorePath; }
+        public long getConnectTimeoutMs() { return connectTimeoutMs; }
+        public void setConnectTimeoutMs(long connectTimeoutMs) { this.connectTimeoutMs = connectTimeoutMs; }
+        public long getHandshakeTimeoutMs() { return handshakeTimeoutMs; }
+        public void setHandshakeTimeoutMs(long handshakeTimeoutMs) { this.handshakeTimeoutMs = handshakeTimeoutMs; }
+        public long getTransferTimeoutMs() { return transferTimeoutMs; }
+        public void setTransferTimeoutMs(long transferTimeoutMs) { this.transferTimeoutMs = transferTimeoutMs; }
     }
 }

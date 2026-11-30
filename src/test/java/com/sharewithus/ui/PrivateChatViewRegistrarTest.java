@@ -10,7 +10,6 @@ import javafx.application.Platform;
 import javafx.scene.Node;
 import javafx.scene.Parent;
 import javafx.stage.Stage;
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -105,19 +104,23 @@ class PrivateChatViewRegistrarTest {
     static void startupFx() throws Exception {
         CountDownLatch latch = new CountDownLatch(1);
         Thread fx = new Thread(() -> {
-            Platform.startup(() -> latch.countDown());
+            try {
+                Platform.startup(() -> latch.countDown());
+            } catch (IllegalStateException alreadyInitialized) {
+                // Another test class (e.g. Member3UiComponentsTest) already
+                // started the toolkit in this fork — that is a success state.
+                latch.countDown();
+            }
         });
         fx.setDaemon(true);
         fx.start();
         assertThat(latch.await(15, TimeUnit.SECONDS)).isTrue();
     }
 
-    @AfterAll
-    static void shutdownFx() {
-        try {
-            Platform.exit();
-        } catch (IllegalStateException ignored) { }
-    }
+    // No Platform.exit(): the JavaFX toolkit is JVM-global and may be shared
+    // with other test classes (e.g. Member3UiComponentsTest). Exiting it here
+    // would break them if this class runs first. The Surefire fork terminates
+    // the JVM after tests complete.
 
     /** Runs {@code action} on the JavaFX thread; returns its result. */
     private static <T> T onFxThread(java.util.concurrent.Callable<T> action) throws Exception {

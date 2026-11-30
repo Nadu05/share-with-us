@@ -133,6 +133,29 @@ public class PrivateChatService {
         this.maxFileSizeBytes = appProperties.getFiles().getMaxSizeBytes();
     }
 
+    /** Configured idle timeout (ms) applied while a transfer is active; 0 disables. */
+    private int transferTimeoutMs() {
+        return (int) Math.max(0L, appProperties.getSecurity().getTransferTimeoutMs());
+    }
+
+    /** Bounds socket reads while a transfer is active so a stalled peer cannot block forever. */
+    private void armTransferTimeout(SSLSocket socket) {
+        try {
+            socket.setSoTimeout(transferTimeoutMs());
+        } catch (java.net.SocketException ignored) {
+            // Socket already closing; the transfer will fail via I/O error.
+        }
+    }
+
+    /** Restores unbounded reads once no transfer is active on the socket. */
+    private void disarmTransferTimeout(SSLSocket socket) {
+        try {
+            socket.setSoTimeout(0);
+        } catch (java.net.SocketException ignored) {
+            // Socket already closing.
+        }
+    }
+
     public synchronized void setListener(Listener listener) {
         this.listener = listener;
     }
@@ -520,6 +543,7 @@ public class PrivateChatService {
                     state.receivedInit = null;
                     state.inboundNextSequence = 0;
                     state.receivedCipherBytes = 0;
+                    disarmTransferTimeout(state.socket);
                 }
             }
         } finally {
@@ -613,6 +637,7 @@ public class PrivateChatService {
             protocolError(state, error);
             return;
         }
+        armTransferTimeout(state.socket);
         Listener l = listener;
         if (l != null) {
             l.onTransferInit(state.socket, frame);
@@ -655,6 +680,7 @@ public class PrivateChatService {
                 state.outboundInit = null;
                 state.outboundNextSequence = 0;
                 state.sentCipherBytes = 0;
+                disarmTransferTimeout(state.socket);
             }
         }
         Listener l = listener;
@@ -691,6 +717,7 @@ public class PrivateChatService {
                 state.outboundInit = frame;
                 state.outboundNextSequence = 0;
                 state.sentCipherBytes = 0;
+                armTransferTimeout(state.socket);
 
                 try {
                     peer.sendFrame(state.socket, frame);
@@ -700,6 +727,7 @@ public class PrivateChatService {
                         state.outboundInit = null;
                         state.outboundNextSequence = 0;
                         state.sentCipherBytes = 0;
+                        disarmTransferTimeout(state.socket);
                     }
                     throw e;
                 }
