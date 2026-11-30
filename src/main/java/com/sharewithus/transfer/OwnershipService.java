@@ -65,6 +65,9 @@ public class OwnershipService {
     private final Clock clock;
     private final ExecutorService workerPool;
 
+    @Autowired(required = false)
+    private com.sharewithus.control.GroupMessageRepository groupMessageRepository;
+
     private final Map<String, Boolean> activeMigrations = new ConcurrentHashMap<>();
     private final CopyOnWriteArrayList<OwnershipMigrationListener> listeners = new CopyOnWriteArrayList<>();
 
@@ -110,6 +113,10 @@ public class OwnershipService {
         this.presenceService = presenceService;
         this.clock = clock != null ? clock : Clock.systemUTC();
         this.workerPool = workerPool != null ? workerPool : Executors.newCachedThreadPool();
+    }
+
+    public void setGroupMessageRepository(com.sharewithus.control.GroupMessageRepository groupMessageRepository) {
+        this.groupMessageRepository = groupMessageRepository;
     }
 
     public void setMembershipValidator(BiPredicate<String, String> validator) {
@@ -162,13 +169,26 @@ public class OwnershipService {
             ));
         }
 
+        List<OwnershipSnapshot.MessageSnapshot> messageSnapshots = new ArrayList<>();
+        if (groupMessageRepository != null) {
+            for (com.sharewithus.control.GroupMessage gm : groupMessageRepository
+                    .findByRoomIdAndSentAtAfterOrderBySentAtAsc(roomId.trim(), cutoff)) {
+                messageSnapshots.add(new OwnershipSnapshot.MessageSnapshot(
+                        gm.getId(),
+                        gm.getSenderId(),
+                        gm.getContent(),
+                        gm.getSentAt()
+                ));
+            }
+        }
+
         return new OwnershipSnapshot(
                 roomId.trim(),
                 currentHostId,
                 successorId,
                 Instant.now(clock),
                 fileSnapshots,
-                List.of()
+                messageSnapshots
         );
     }
 
@@ -334,6 +354,20 @@ public class OwnershipService {
                 );
                 fileRecordRepository.save(record);
                 importedCount++;
+            }
+
+            if (groupMessageRepository != null && snapshot.messages() != null) {
+                for (OwnershipSnapshot.MessageSnapshot msgSnap : snapshot.messages()) {
+                    com.sharewithus.control.GroupMessage gm = new com.sharewithus.control.GroupMessage(
+                            msgSnap.id(),
+                            roomId,
+                            msgSnap.senderId(),
+                            msgSnap.senderId(),
+                            msgSnap.content(),
+                            msgSnap.sentAt()
+                    );
+                    groupMessageRepository.save(gm);
+                }
             }
 
             // Register newly hosted room on New Host

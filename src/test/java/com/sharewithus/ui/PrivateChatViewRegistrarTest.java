@@ -104,19 +104,17 @@ class PrivateChatViewRegistrarTest {
     @BeforeAll
     static void startupFx() throws Exception {
         CountDownLatch latch = new CountDownLatch(1);
-        Thread fx = new Thread(() -> {
-            Platform.startup(() -> latch.countDown());
-        });
-        fx.setDaemon(true);
-        fx.start();
+        try {
+            Platform.startup(latch::countDown);
+        } catch (IllegalStateException alreadyStarted) {
+            latch.countDown();
+        }
         assertThat(latch.await(15, TimeUnit.SECONDS)).isTrue();
     }
 
     @AfterAll
     static void shutdownFx() {
-        try {
-            Platform.exit();
-        } catch (IllegalStateException ignored) { }
+        // Keep JavaFX Platform running for other test classes in the same JVM
     }
 
     /** Runs {@code action} on the JavaFX thread; returns its result. */

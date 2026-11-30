@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<?import javafx.geometry.Insets?>
+<?import javafx.scene.control.Label?>
+<?import javafx.scene.control.ScrollPane?>
+<?import javafx.scene.layout.HBox?>
+<?import javafx.scene.layout.Priority?>
+<?import javafx.scene.layout.Region?>
+<?import javafx.scene.layout.VBox?>
+
+<VBox fx:id="rootPanel"
+      xmlns="http://javafx.com/javafx/21"
+      xmlns:fx="http://javafx.com/fxml/1"
+      fx:controller="com.sharewithus.ui.JoinRequestsController"
+      stylesheets="@../styles/theme.css"
+      spacing="12.0"
+      prefWidth="240.0">
+
+    <padding>
+        <Insets top="14.0" right="12.0" bottom="14.0" left="12.0"/>
+    </padding>
+
+    <!-- Pending Join Requests Section (Host Only) -->
+    <VBox fx:id="pendingRequestsSection" spacing="8.0">
+        <HBox alignment="CENTER_LEFT" spacing="6.0">
+            <Label text="Pending Join Requests" styleClass="heading-md"/>
+            <Region HBox.hgrow="ALWAYS"/>
+            <Label fx:id="pendingCountBadge" text="0" styleClass="pill-badge"/>
+        </HBox>
+
+        <ScrollPane fitToWidth="true"
+                    hbarPolicy="NEVER"
+                    prefHeight="180.0"
+                    style="-fx-background-color: transparent; -fx-background: transparent; -fx-border-width: 0;">
+            <content>
+                <VBox fx:id="requestsListContainer" spacing="8.0"/>
+            </content>
+        </ScrollPane>
+
+        <Label fx:id="emptyRequestsLabel"
+               text="No pending join requests."
+               styleClass="text-meta"
+               wrapText="true"/>
+    </VBox>
+
+    <!-- Room Members List Section (Mounted in Right Sidebar) -->
+    <VBox fx:id="membersSection" spacing="8.0" VBox.vgrow="ALWAYS">
+        <HBox alignment="CENTER_LEFT" spacing="6.0">
+            <Label text="Room Members" styleClass="heading-md"/>
+            <Region HBox.hgrow="ALWAYS"/>
+            <Label fx:id="memberCountBadge" text="0 / 20" styleClass="pill-badge"/>
+        </HBox>
+
+        <ScrollPane fitToWidth="true"
+                    hbarPolicy="NEVER"
+                    VBox.vgrow="ALWAYS"
+                    style="-fx-background-color: transparent; -fx-background: transparent; -fx-border-width: 0;">
+            <content>
+                <VBox fx:id="membersListContainer" spacing="6.0"/>
+            </content>
+        </ScrollPane>
+    </VBox>
+</VBox>
