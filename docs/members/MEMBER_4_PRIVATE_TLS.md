@@ -49,7 +49,7 @@ Owns **private text messages and private file transfers (up to 25 MB)** sent **d
 - `CryptoHelper` — AES-256-GCM (fresh 12-byte IV per payload, 128-bit tag), SHA-256 helpers.
 - `PrivateTransferSession` — per-connection payload crypto; accepts a caller-supplied `SecretKey` (key exchange is NOT implemented).
 - `PrivateFileTransfer` — bounded-memory chunking (48 KB internal), filename sanitization, `Reassembler` with sequence/size/SHA-256-before-publish/no-overwrite/temp-cleanup.
-- `PrivateChatService` — transport orchestration: one reader per socket, serialized writes, one transfer per connection, exactly-once ACK completion, 25 MB FILE-only limit.
+- `PrivateChatService` — transport state: serialized writes, one transfer per connection, 25 MB FILE-only limit, and accepted-socket lifecycle cleanup on close, malformed frames, and timeout.
 - `PrivateChatView`/`Controller`/`Registrar`/`PrivateChatConfig` — dark-theme UI per design tokens, lazy Spring beans, prototype controller, `DIRECT_CHATS` shell registration, honest status text, Send P2P disabled.
 
 ### Security assumptions & limitations
@@ -58,9 +58,15 @@ Owns **private text messages and private file transfers (up to 25 MB)** sent **d
 - `PrivateFrameCodec` wire format is locally proposed, not team-approved.
 - Byte counts reported on completion are encrypted payload bytes, not plaintext.
 
+### Inbound receive lifecycle status
+- `PrivateTlsPeer` reports accepted TLS socket open/close events to `PrivateChatService`. The service registers per-socket state, decodes frames with `PrivateFrameCodec`, validates transfer direction, sequence, and the configured 25 MiB limit, and removes state when the connection closes or a read times out. Malformed frames close the socket; no file is published from those events.
+- Application-level inbound file receive is **not enabled**. A TLS handshake only encrypts the channel; it does not authorize the sender. The current code has no verified peer-identity contract and no session-key exchange/provider to create a `PrivateTransferSession`. Therefore production code must not create a reassembler, decrypt chunks, send a success ACK, or invoke the Saved Area handoff for an inbound transfer yet.
+- `PrivateChatService.completeInboundFile(...)` remains a verified-completion primitive for a future authorized coordinator. It checks metadata against the active `TRANSFER_INIT`, then delegates byte-count/SHA-256 verification and safe publication to `PrivateFileTransfer.Reassembler`. Only after publication and a successful ACK does it notify `onPrivateFileReceived`; the controller uses Member 3's `SavedItemService.saveFile(...)` with an authenticated local user and an unverified-peer label.
+- The receive coordinator still requires two approved prerequisites: peer identity verification and session-key establishment. Once supplied, it must own one reassembler per authorized FILE transfer and abort it on disconnect, timeout, malformed frames, or verification failure; the accepted-socket lifecycle callbacks provide the cleanup boundary. Until then, only transport lifecycle/state cleanup is active.
+
 ### Contracts required from other members
 - **Member 2:** `PEER_LOOKUP` (`0x06`) client API — request/response encoding, response type code, Java interface — to replace the manual host/port test connect.
-- **Member 3:** persistence API for verified private files (destination selection, `FileRecord` metadata, sender/recipient association, SHA-256 propagation, duplicate-name policy, Saved Area notification event).
+- **Member 3:** integrated through `SavedItemService.saveFile(...)` and `SavedItem` for user-scoped, deduplicated Saved Area snapshots. No new `FileRecord` write path is introduced by this inbound lifecycle scaffold.
 - **Member 5:** recipient-selection contract — a way to pass the chosen peer identity into `DIRECT_CHATS` (current `ShellHost.navigateTo` carries no payload). `SessionProvider`/`UserSession` is consumed for local sender identity only.
 - **Team lead:** session-key exchange mechanism, peer certificate trust/identity policy, private message envelope format, chunk-size approval.
 

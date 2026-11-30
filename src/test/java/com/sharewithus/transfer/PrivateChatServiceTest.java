@@ -529,6 +529,74 @@ class PrivateChatServiceTest {
     }
 
     @Test
+    @DisplayName("accepted inbound connection state is removed after an interrupted transfer")
+    void inboundConnection_cleanupOnInterruptedTransfer() throws Exception {
+        PrivateChatService receiver = newService();
+        RecordingListener receiverListener = new RecordingListener();
+        receiver.setListener(receiverListener);
+        PrivateChatService sender = newService();
+        SSLSocket outbound = sender.connectToPeer("127.0.0.1", receiver.getPort());
+        await(receiverListener.openedLatch);
+
+        PrivateFrame init = PrivateFrame.init(PrivateFrame.TransferType.FILE, "alice",
+                "interrupted.bin", 12L, TEST_SHA256, TEST_KEY_PLACEHOLDER);
+        sender.sendFrame(outbound, init);
+        await(receiverListener.initLatch);
+        SSLSocket inbound = receiverListener.lastSocket.get();
+        assertThat(receiver.activeConnectionCount()).isEqualTo(1);
+        assertThat(receiver.hasPendingInboundTransfer(inbound)).isTrue();
+
+        outbound.close();
+        await(receiverListener.closedLatch);
+
+        assertThat(receiver.activeConnectionCount()).isZero();
+        assertThat(receiver.hasPendingInboundTransfer(inbound)).isFalse();
+        assertThat(receiverListener.receivedFileCount.get()).isZero();
+    }
+
+    @Test
+    @DisplayName("malformed frame closes and removes accepted inbound connection state")
+    void inboundConnection_cleanupOnMalformedFrame() throws Exception {
+        PrivateChatService receiver = newService();
+        RecordingListener receiverListener = new RecordingListener();
+        receiver.setListener(receiverListener);
+        PrivateChatService sender = newService();
+        SSLSocket outbound = sender.connectToPeer("127.0.0.1", receiver.getPort());
+        await(receiverListener.openedLatch);
+
+        outbound.getOutputStream().write(new byte[]{0, 0, 0, 0});
+        outbound.getOutputStream().flush();
+        await(receiverListener.closedLatch);
+
+        assertThat(receiver.activeConnectionCount()).isZero();
+        assertThat(receiverListener.initLatch.getCount()).isEqualTo(1);
+        assertThat(receiverListener.receivedFileCount.get()).isZero();
+    }
+
+    @Test
+    @DisplayName("inbound transfer timeout removes accepted connection and pending state")
+    void inboundConnection_timeoutClearsPendingTransfer() throws Exception {
+        appProperties.getSecurity().setTransferTimeoutMs(250);
+        PrivateChatService receiver = newService();
+        RecordingListener receiverListener = new RecordingListener();
+        receiver.setListener(receiverListener);
+        PrivateChatService sender = newService();
+        SSLSocket outbound = sender.connectToPeer("127.0.0.1", receiver.getPort());
+        await(receiverListener.openedLatch);
+        sender.sendFrame(outbound, PrivateFrame.init(PrivateFrame.TransferType.FILE, "alice",
+                "timeout.bin", 8L, TEST_SHA256, TEST_KEY_PLACEHOLDER));
+        await(receiverListener.initLatch);
+        SSLSocket inbound = receiverListener.lastSocket.get();
+        assertThat(receiver.hasPendingInboundTransfer(inbound)).isTrue();
+
+        await(receiverListener.closedLatch);
+
+        assertThat(receiver.activeConnectionCount()).isZero();
+        assertThat(receiver.hasPendingInboundTransfer(inbound)).isFalse();
+        assertThat(receiverListener.receivedFileCount.get()).isZero();
+    }
+
+    @Test
     @DisplayName("stop should close outbound sockets and terminate reader threads")
     void stop_closesOutboundConnections() throws Exception {
         PrivateChatService receiver = newService();

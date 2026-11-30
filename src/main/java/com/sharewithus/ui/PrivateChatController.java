@@ -779,12 +779,15 @@ public class PrivateChatController implements Initializable {
             @Override public void onTransferInit(SSLSocket socket, PrivateFrame frame) {
                 String meta = "type=" + frame.getTransferType()
                         + ", declaredSize=" + frame.getFileSizeBytes() + " bytes";
-                runOnFxThread(() -> setConnectionStatus("Incoming transfer: " + meta));
+                runOnFxThread(() -> setConnectionStatus(
+                        "Inbound transfer metadata received (" + meta
+                                + "); payload processing awaits verified identity and session key"));
             }
 
             @Override public void onDataChunk(SSLSocket socket, PrivateFrame frame) {
                 runOnFxThread(() -> appendStatusNote(
-                        "Encrypted payload chunk received (seq " + frame.getSequenceNumber() + ")"));
+                        "Encrypted chunk observed but not decrypted (seq "
+                                + frame.getSequenceNumber() + ")"));
             }
 
             @Override public void onTransferAck(SSLSocket socket, PrivateFrame frame) {
@@ -795,8 +798,8 @@ public class PrivateChatController implements Initializable {
             @Override public void onTransferComplete(SSLSocket socket, PrivateFrame initFrame,
                                                    long totalBytes) {
                 runOnFxThread(() -> setConnectionStatus(
-                        "Transfer finished — " + totalBytes
-                                + " encrypted payload bytes observed (not plaintext)"));
+                        "Transport transfer concluded — " + totalBytes
+                                + " encrypted payload bytes observed (not plaintext or identity proof)"));
             }
 
             @Override public void onPrivateFileReceived(SSLSocket socket, PrivateFrame initFrame,

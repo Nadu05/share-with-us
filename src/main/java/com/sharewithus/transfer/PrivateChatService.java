@@ -11,6 +11,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -23,7 +24,8 @@ import java.util.concurrent.locks.ReentrantLock;
  *   <li>Outbound connections via {@link #connectToPeer(String, int)}: one TLS
  *       socket, one registered connection state, exactly one reader thread.</li>
  *   <li>Inbound frames delivered by the peer's {@code FrameHandler} (the peer's
- *       per-socket worker is the single reader for accepted sockets).</li>
+ *       per-socket worker is the single reader for accepted sockets); accepted
+ *       socket lifecycle is tracked separately.</li>
  *   <li>Per-socket write serialization via a {@link ReentrantLock}; reads are
  *       never guarded by it.</li>
  *   <li>Frame dispatch for {@code TRANSFER_INIT}, {@code DATA_CHUNK} and
@@ -61,11 +63,11 @@ import java.util.concurrent.locks.ReentrantLock;
  *
  * <p><b>Explicitly NOT implemented (pending team-leader confirmation):</b>
  * session-key generation/wrapping/exchange, PEER_LOOKUP (Member 2), certificate
- * trust policy, and automatic inbound reassembler/session lifecycle management.
- * The controller handles Saved Area persistence only through
- * {@link Listener#onPrivateFileReceived} after verified publication and a
- * successful ACK. No raw key material is ever placed in
- * {@code encryptedSessionKey} by this class.</p>
+ * trust policy, and application-level inbound file receive coordination.
+ * The existing completion API can hand a verified, published file to the
+ * controller, but is not called automatically until both peer identity and
+ * session-key establishment have approved contracts. No raw key material is
+ * ever placed in {@code encryptedSessionKey} by this class.</p>
  */
 public class PrivateChatService {
 
@@ -94,6 +96,8 @@ public class PrivateChatService {
          * Fired after an inbound FILE has been verified, published, and its
          * SUCCESS ACK has been sent. The transfer id is local and is not a
          * protocol field; it remains stable for retries using the same reassembler.
+         * Callers must establish peer authorization and the session key before
+         * invoking the receive/decryption APIs; this service does not do either.
          */
         default void onPrivateFileReceived(SSLSocket socket, PrivateFrame initFrame,
                                            Path publishedPath, String transferId) { }
@@ -116,6 +120,7 @@ public class PrivateChatService {
         volatile PrivateFrame outboundInit;
         volatile int outboundNextSequence;
         volatile long sentCipherBytes;
+        final AtomicBoolean closeNotified = new AtomicBoolean();
 
         ConnectionState(SSLSocket socket, boolean outbound) {
             this.socket = socket;
@@ -197,6 +202,17 @@ public class PrivateChatService {
             return;
         }
         peer.setFrameHandler(this::onPeerFrame);
+        peer.setConnectionListener(new PrivateTlsPeer.ConnectionListener() {
+            @Override
+            public void onConnectionOpened(SSLSocket socket) {
+                onInboundConnectionOpened(socket);
+            }
+
+            @Override
+            public void onConnectionClosed(SSLSocket socket) {
+                onInboundConnectionClosed(socket);
+            }
+        });
         running = true;
         try {
             peer.start();
@@ -405,7 +421,9 @@ public class PrivateChatService {
      * Decrypts and authenticates an inbound {@code DATA_CHUNK} frame's payload
      * using the caller-supplied session key. Returns plaintext only after the
      * GCM tag verifies; tampered ciphertext or a wrong key throw
-     * {@link GeneralSecurityException} and no plaintext is exposed.
+     * {@link GeneralSecurityException} and no plaintext is exposed. The caller
+     * must establish peer authorization and the session key first; TLS alone
+     * is not authorization.
      */
     public byte[] decryptChunk(PrivateFrame frame, PrivateTransferSession session)
             throws GeneralSecurityException {
@@ -460,6 +478,8 @@ public class PrivateChatService {
      * {@code FAILED_SECURITY} on other verification failures. On any failure
      * the reassembler is aborted (temp file removed) and no success is
      * reported. Returns the published path, or {@code null} on failure.
+     * The caller must only invoke this after peer authorization and session-key
+     * establishment; neither prerequisite is implemented by this service.
      */
     public Path completeInboundFile(SSLSocket socket,
                                     PrivateFileTransfer.Reassembler reassembler)
@@ -643,12 +663,47 @@ public class PrivateChatService {
     }
 
     private void cleanupConnection(ConnectionState state) {
-        connections.remove(state.socket);
         readerThreads.remove(Thread.currentThread());
+        connections.remove(state.socket, state);
+        if (!state.closeNotified.compareAndSet(false, true)) {
+            closeQuietly(state.socket);
+            return;
+        }
+        synchronized (state) {
+            state.receivedInit = null;
+            state.inboundNextSequence = 0;
+            state.receivedCipherBytes = 0;
+            state.outboundInit = null;
+            state.outboundNextSequence = 0;
+            state.sentCipherBytes = 0;
+        }
+        disarmTransferTimeout(state.socket);
         closeQuietly(state.socket);
         Listener l = listener;
         if (l != null) {
             l.onConnectionClosed(state.socket);
+        }
+    }
+
+    private void onInboundConnectionOpened(SSLSocket socket) {
+        if (!running) {
+            closeQuietly(socket);
+            return;
+        }
+        ConnectionState state = new ConnectionState(socket, false);
+        if (connections.putIfAbsent(socket, state) != null) {
+            return;
+        }
+        Listener l = listener;
+        if (l != null) {
+            l.onConnectionOpened(socket);
+        }
+    }
+
+    private void onInboundConnectionClosed(SSLSocket socket) {
+        ConnectionState state = connections.get(socket);
+        if (state != null && !state.outbound) {
+            cleanupConnection(state);
         }
     }
 
@@ -793,16 +848,13 @@ public class PrivateChatService {
      * owns the socket.
      */
     private void protocolError(ConnectionState state, String reason) {
-        connections.remove(state.socket);
         try {
             Listener l = listener;
             if (l != null) {
                 l.onProtocolError(state.socket, reason);
             }
         } finally {
-            // The socket must close even if the listener throws; the
-            // exception propagates to the caller's error handling.
-            closeQuietly(state.socket);
+            cleanupConnection(state);
         }
     }
 

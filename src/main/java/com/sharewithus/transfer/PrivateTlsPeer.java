@@ -57,6 +57,15 @@ public class PrivateTlsPeer {
         void handleFrame(PrivateFrame frame, SSLSocket socket) throws IOException;
     }
 
+    /**
+     * Lifecycle callbacks for accepted TLS sockets. A completed TLS handshake
+     * does not establish a verified peer identity.
+     */
+    public interface ConnectionListener {
+        default void onConnectionOpened(SSLSocket socket) { }
+        default void onConnectionClosed(SSLSocket socket) { }
+    }
+
     private final int port;
     private final PrivateFrameCodec codec;
     private final SSLContext sslContext;
@@ -68,6 +77,7 @@ public class PrivateTlsPeer {
     private final Set<SSLSocket> activeSockets = ConcurrentHashMap.newKeySet();
     private volatile boolean running = false;
     private volatile FrameHandler frameHandler;
+    private volatile ConnectionListener connectionListener;
 
     public PrivateTlsPeer(AppProperties appProperties, PrivateFrameCodec codec, SSLContext sslContext) {
         this(
@@ -112,6 +122,10 @@ public class PrivateTlsPeer {
      */
     public void setFrameHandler(FrameHandler frameHandler) {
         this.frameHandler = frameHandler;
+    }
+
+    public void setConnectionListener(ConnectionListener connectionListener) {
+        this.connectionListener = connectionListener;
     }
 
     /**
@@ -206,11 +220,18 @@ public class PrivateTlsPeer {
     }
 
     private void handleIncomingConnection(SSLSocket socket) {
+        ConnectionListener activeConnectionListener = null;
+        boolean connectionOpened = false;
         try {
             socket.startHandshake();
             // Handshake succeeded: lift the handshake timeout so frame transfers
             // are not bounded by it.
             socket.setSoTimeout(0);
+            activeConnectionListener = connectionListener;
+            if (activeConnectionListener != null) {
+                connectionOpened = true;
+                activeConnectionListener.onConnectionOpened(socket);
+            }
             InputStream in = socket.getInputStream();
             while (running && !socket.isClosed()) {
                 PrivateFrame frame = codec.decode(in);
@@ -230,7 +251,15 @@ public class PrivateTlsPeer {
             log.warn("Unexpected error while handling incoming TLS connection", e);
         } finally {
             activeSockets.remove(socket);
-            closeQuietly(socket);
+            try {
+                if (connectionOpened) {
+                    activeConnectionListener.onConnectionClosed(socket);
+                }
+            } catch (RuntimeException e) {
+                log.warn("Inbound TLS connection-close callback failed", e);
+            } finally {
+                closeQuietly(socket);
+            }
         }
     }
 
