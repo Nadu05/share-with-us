@@ -302,7 +302,7 @@ class PrivateChatViewRegistrarTest {
             Node badge = root.lookup("#securityBadgeLabel");
             assertThat(badge).isInstanceOf(javafx.scene.control.Label.class);
             assertThat(((javafx.scene.control.Label) badge).getText())
-                    .isEqualTo("Direct P2P • Encryption Pending");
+                    .isEqualTo("Security Pending • Identity Unverified");
         }
     }
 
@@ -440,6 +440,28 @@ class PrivateChatViewRegistrarTest {
             assertThat(presenceLabel.getText()).contains("not a verified connection");
             assertThat(endpointLabel.getText()).isEqualTo("Endpoint: 192.168.1.10:5001");
             assertThat(presenceStub.listenerCount()).isEqualTo(1);
+
+            PrivateChatService service = mock(PrivateChatService.class);
+            java.lang.reflect.Method installListener =
+                    PrivateChatController.class.getDeclaredMethod(
+                            "installServiceListener", PrivateChatService.class);
+            installListener.setAccessible(true);
+            onFxThread(() -> {
+                installListener.invoke(controller, service);
+                return null;
+            });
+            ArgumentCaptor<PrivateChatService.StatusListener> listenerCaptor =
+                    ArgumentCaptor.forClass(PrivateChatService.StatusListener.class);
+            verify(service).setStatusListener(listenerCaptor.capture());
+            javax.net.ssl.SSLSocket socket = mock(javax.net.ssl.SSLSocket.class);
+            when(socket.getInetAddress()).thenReturn(
+                    java.net.InetAddress.getByName("203.0.113.8"));
+            when(socket.getPort()).thenReturn(5001);
+            onFxThread(() -> {
+                listenerCaptor.getValue().onConnectionOpened(socket);
+                return null;
+            });
+            assertThat(endpointLabel.getText()).isEqualTo("Endpoint: 192.168.1.10:5001");
 
             // Listener notifications arrive from the discovery thread and update controls on FX.
             presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
@@ -799,11 +821,11 @@ class PrivateChatViewRegistrarTest {
 
             try {
                 // Initial state.
-                assertThat(liveBadge.getText()).isEqualTo("Direct P2P • Encryption Pending");
+                assertThat(liveBadge.getText()).isEqualTo("Security Pending • Identity Unverified");
 
                 // TLS open -> badge reflects channel only.
                 onFxThread(() -> { c.setTlsStatus("open"); return null; });
-                assertThat(liveBadge.getText()).isEqualTo("Direct P2P • TLS Channel Open");
+                assertThat(liveBadge.getText()).isEqualTo("TLS Channel Open • Identity Unverified");
 
                 // Transfer/status text must NOT alter the badge.
                 onFxThread(() -> {
@@ -813,13 +835,13 @@ class PrivateChatViewRegistrarTest {
                     c.setConnectionStatusPublic("Protocol error");
                     return null;
                 });
-                assertThat(liveBadge.getText()).isEqualTo("Direct P2P • TLS Channel Open");
+                assertThat(liveBadge.getText()).isEqualTo("TLS Channel Open • Identity Unverified");
 
                 // Ambiguous "not open" must not produce an open badge.
                 onFxThread(() -> { c.setTlsStatus("closed"); return null; });
                 assertThat(liveBadge.getText()).isEqualTo("Direct P2P • Disconnected");
                 onFxThread(() -> { c.setTlsStatus("not open"); return null; });
-                assertThat(liveBadge.getText()).isEqualTo("Direct P2P • Encryption Pending");
+                assertThat(liveBadge.getText()).isEqualTo("Security Pending • Identity Unverified");
 
                 // Send stays disabled throughout.
                 assertThat(sendButton.isDisabled()).isTrue();
@@ -859,7 +881,7 @@ class PrivateChatViewRegistrarTest {
                     c.onConnectAttemptFailed();
                     return null;
                 });
-                assertThat(liveBadge.getText()).isEqualTo("Direct P2P • TLS Channel Open");
+                assertThat(liveBadge.getText()).isEqualTo("TLS Channel Open • Identity Unverified");
 
                 // No channel open, attempt fails: badge honestly drops.
                 onFxThread(() -> {
@@ -876,8 +898,8 @@ class PrivateChatViewRegistrarTest {
     }
 
     @Test
-    @DisplayName("remove-selected-file button exists inside file card and fires safely")
-    void removeSelectedFileButton_presentAndSafe() throws Exception {
+    @DisplayName("file selection replaces, validates, and clears the displayed item")
+    void selectedFile_displayAndValidation() throws Exception {
         try (AnnotationConfigApplicationContext ctx = minimalContext()) {
             AtomicReference<javafx.scene.Parent> rootRef = new AtomicReference<>();
             AtomicReference<Object> ctrlRef = new AtomicReference<>();
@@ -896,12 +918,49 @@ class PrivateChatViewRegistrarTest {
             PrivateChatController c = (PrivateChatController) ctrlRef.get();
             Node card = rootRef.get().lookup("#selectedFileCard");
             Node removeBtn = rootRef.get().lookup("#removeSelectedFileButton");
+            Label fileName = (Label) rootRef.get().lookup("#selectedFileLabel");
+            Label fileStatus = (Label) rootRef.get().lookup("#selectedFileStatusLabel");
             assertThat(card).isNotNull();
             assertThat(removeBtn).isInstanceOf(javafx.scene.control.Button.class);
-            // Card starts hidden; firing remove on empty state is a safe no-op.
             assertThat(card.isVisible()).isFalse();
+
+            Path emptyFile = Files.createFile(tempDir.resolve("empty.txt"));
+            Path replacementFile = tempDir.resolve("replacement.txt");
+            Files.writeString(replacementFile, "demo");
+            Path tooLargeFile = tempDir.resolve("too-large.bin");
+            try (java.io.RandomAccessFile largeFile =
+                         new java.io.RandomAccessFile(tooLargeFile.toFile(), "rw")) {
+                largeFile.setLength(25L * 1024 * 1024 + 1);
+            }
+            Path directory = Files.createDirectory(tempDir.resolve("not-a-file"));
+
             onFxThread(() -> {
+                assertThat(c.selectFileForDisplay(emptyFile.toFile())).isNull();
+                assertThat(fileName.getText()).isEqualTo("empty.txt");
+                assertThat(fileStatus.getText()).contains("0 B", "Selected only");
+                assertThat(card.isVisible()).isTrue();
+
+                assertThat(c.selectFileForDisplay(replacementFile.toFile())).isNull();
+                assertThat(fileName.getText()).isEqualTo("replacement.txt");
+                assertThat(fileStatus.getText()).contains("4 B");
+
+                c.setRecipient("peer-2", "Bob");
+                assertThat(card.isVisible()).isFalse();
+                c.setRecipient("peer-1", "Alice");
+
+                assertThat(c.selectFileForDisplay(directory.toFile()))
+                        .contains("not a readable file");
+                assertThat(fileName.getText()).isEmpty();
+                assertThat(fileStatus.getText()).contains("not a readable file");
+                assertThat(card.isVisible()).isTrue();
+
+                assertThat(c.selectFileForDisplay(tooLargeFile.toFile()))
+                        .contains("exceeds the 25 MiB");
+                assertThat(fileName.getText()).isEmpty();
+                assertThat(fileStatus.getText()).contains("25 MiB");
+
                 ((javafx.scene.control.Button) removeBtn).fire();
+                assertThat(fileStatus.getText()).isEmpty();
                 return null;
             });
             assertThat(card.isVisible()).isFalse();

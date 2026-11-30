@@ -39,7 +39,7 @@
                 </VBox>
                 <Region HBox.hgrow="ALWAYS"/>
                 <Label fx:id="securityBadgeLabel"
-                       text="Direct P2P • Encryption Pending"
+                       text="Security Pending • Identity Unverified"
                        styleClass="private-chat-status-pending"/>
             </HBox>
         </StackPane>

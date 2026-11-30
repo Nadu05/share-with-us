@@ -198,7 +198,7 @@ public class PrivateChatController implements Initializable {
             });
         }
         if (securityBadgeLabel != null) {
-            securityBadgeLabel.setText("Direct P2P • Encryption Pending");
+            securityBadgeLabel.setText("Security Pending • Identity Unverified");
             applySecurityBadgeStyle("private-chat-status-pending");
         }
         if (peerEndpointLabel != null) {
@@ -244,9 +244,14 @@ public class PrivateChatController implements Initializable {
      * prove a TLS connection, a known endpoint, or verified identity.</p>
      */
     public void setRecipient(String userId, String displayName) {
-        recipientUserId = (userId == null || userId.isBlank()) ? null : userId.trim();
+        String selectedUserId = (userId == null || userId.isBlank()) ? null : userId.trim();
+        boolean recipientChanged = !java.util.Objects.equals(recipientUserId, selectedUserId);
+        recipientUserId = selectedUserId;
         lookupGeneration++; // invalidate any in-flight lookup for a previous recipient
         runOnFxThread(() -> {
+            if (recipientChanged) {
+                clearSelectedFile();
+            }
             peerNameLabel.setText(displayName != null && !displayName.isBlank()
                     ? displayName : (recipientUserId != null ? recipientUserId : "Private Conversation"));
             if (connectionStatusLabel != null) {
@@ -622,30 +627,60 @@ public class PrivateChatController implements Initializable {
             return;
         }
 
-        long size = file.length();
-        if (size > MAX_FILE_SIZE_BYTES) {
-            selectedFileLabel.setText("");
-            if (selectedFileCard != null) {
-                selectedFileCard.setVisible(false);
-                selectedFileCard.setManaged(false);
+        String error = selectFileForDisplay(file);
+        if (error != null) {
+            showAlert("File not selected", error);
+        }
+    }
+
+    String selectFileForDisplay(File file) {
+        String error;
+        long size = -1;
+        if (file == null) {
+            error = "Choose a readable file.";
+        } else {
+            try {
+                if (!java.nio.file.Files.isRegularFile(file.toPath())
+                        || !java.nio.file.Files.isReadable(file.toPath())) {
+                    error = "The selected item is not a readable file.";
+                } else {
+                    size = java.nio.file.Files.size(file.toPath());
+                    if (size > MAX_FILE_SIZE_BYTES) {
+                        error = "'" + file.getName() + "' is " + formatSize(size)
+                                + ", which exceeds the 25 MiB private-file limit.";
+                    } else {
+                        error = null;
+                    }
+                }
+            } catch (IOException | SecurityException ex) {
+                error = "The selected file could not be read: " + safeMessage(ex);
             }
-            showAlert("File too large",
-                    "'" + file.getName() + "' is " + formatSize(size)
-                            + ", which exceeds the 25 MB private transfer limit.");
-            return;
         }
 
-        // Selection only — no upload or transmission happens here, and the
-        // private transfer protocol is not yet approved.
-        selectedFileLabel.setText(file.getName());
+        if (error != null) {
+            clearSelectedFile();
+            if (selectedFileStatusLabel != null) {
+                selectedFileStatusLabel.setText(error);
+            }
+            if (selectedFileCard != null) {
+                selectedFileCard.setVisible(true);
+                selectedFileCard.setManaged(true);
+            }
+            return error;
+        }
+
+        if (selectedFileLabel != null) {
+            selectedFileLabel.setText(file.getName());
+        }
         if (selectedFileStatusLabel != null) {
             selectedFileStatusLabel.setText(formatSize(size)
-                    + " • Selected • Transfer pending protocol approval");
+                    + " • Selected only • Sending is disabled pending protocol approval");
         }
         if (selectedFileCard != null) {
             selectedFileCard.setVisible(true);
             selectedFileCard.setManaged(true);
         }
+        return null;
     }
 
     /**
@@ -654,6 +689,10 @@ public class PrivateChatController implements Initializable {
      */
     @FXML
     private void handleRemoveSelectedFile() {
+        clearSelectedFile();
+    }
+
+    private void clearSelectedFile() {
         if (selectedFileLabel != null) {
             selectedFileLabel.setText("");
         }
@@ -698,11 +737,10 @@ public class PrivateChatController implements Initializable {
                 String endpoint = socket.getInetAddress().getHostAddress() + ":" + socket.getPort();
                 runOnFxThread(() -> {
                     tlsChannelOpen = true;
-                    peerEndpointLabel.setText(endpoint);
                     setTlsBadgeOpen();
                     setConnectionStatus(
-                            "Connected to " + endpoint
-                                    + " — TLS channel open; peer identity NOT verified");
+                            "TLS channel open with " + endpoint
+                                    + " — peer identity NOT verified; this is not a private-chat session");
                 });
             }
 
@@ -866,7 +904,7 @@ public class PrivateChatController implements Initializable {
      */
     private void setTlsBadgeOpen() {
         if (securityBadgeLabel != null) {
-            securityBadgeLabel.setText("Direct P2P • TLS Channel Open");
+            securityBadgeLabel.setText("TLS Channel Open • Identity Unverified");
             applySecurityBadgeStyle("private-chat-status-connected");
         }
     }
@@ -893,7 +931,7 @@ public class PrivateChatController implements Initializable {
 
     private void setTlsBadgePending() {
         if (securityBadgeLabel != null) {
-            securityBadgeLabel.setText("Direct P2P • Encryption Pending");
+            securityBadgeLabel.setText("Security Pending • Identity Unverified");
             applySecurityBadgeStyle("private-chat-status-pending");
         }
     }
