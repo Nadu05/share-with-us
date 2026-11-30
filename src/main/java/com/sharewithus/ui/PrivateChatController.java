@@ -581,9 +581,8 @@ public class PrivateChatController implements Initializable {
 
     @FXML
     private void handleConnect() {
-        // Endpoint discovery is useful for display only. TLS peer identity and
-        // session-key exchange are not approved, so this view never opens a
-        // connection or transmits a private payload.
+        // This action displays a validated endpoint; sends perform a fresh
+        // lookup in PrivateChatService before opening their TLS connection.
         PeerLookupGateway gateway = lookupProvider.getIfAvailable();
         String recipient = recipientUserId;
         if (gateway != null && recipient != null) {
@@ -591,8 +590,7 @@ public class PrivateChatController implements Initializable {
             return;
         }
         showAlert("Private transfer unavailable",
-                "Peer identity verification and session-key exchange must be approved "
-                        + "before a direct connection can be used.");
+                "The peer lookup service is unavailable, so the recipient endpoint cannot be resolved.");
     }
 
     /**
@@ -676,7 +674,7 @@ public class PrivateChatController implements Initializable {
                 peerEndpointLabel.setText("Endpoint: " + formattedEndpoint);
             }
             setConnectionStatus("Endpoint resolved via TCP 5000: " + formattedEndpoint
-                    + " — connection blocked pending peer identity and session-key contracts");
+                    + " — sends perform a fresh lookup before connecting");
         });
     }
 
@@ -730,7 +728,7 @@ public class PrivateChatController implements Initializable {
         messageInput.clear();
         transferInProgress = true;
         updateActionAvailability();
-        setConnectionStatus("Connecting to " + formatEndpoint(peer.ip(), peer.tlsPort()));
+        setConnectionStatus("Resolving recipient via TCP 5000…");
 
         CompletableFuture.supplyAsync(() ->
                         history.recordPending(user.userId(), peer.userId(), content).getId())
@@ -745,8 +743,7 @@ public class PrivateChatController implements Initializable {
                         });
                         return;
                     }
-                    currentService.sendPrivateText(
-                            peer.ip(), peer.tlsPort(), user.userId(), peer.userId(), content)
+                    currentService.sendPrivateText(user.userId(), peer.userId(), content)
                             .whenComplete((result, sendError) ->
                                     finishTextSend(history, historyId, result, sendError, stateLabel));
                 });
@@ -867,10 +864,9 @@ public class PrivateChatController implements Initializable {
             transferProgressBar.setVisible(true);
             transferProgressBar.setManaged(true);
         }
-        selectedFileStatusLabel.setText("Connecting and verifying peer identity…");
-        setConnectionStatus("Connecting to " + formatEndpoint(peer.ip(), peer.tlsPort()));
-        currentService.sendPrivateFile(
-                peer.ip(), peer.tlsPort(), user.userId(), peer.userId(), file)
+        selectedFileStatusLabel.setText("Resolving recipient and verifying peer identity…");
+        setConnectionStatus("Resolving recipient via TCP 5000…");
+        currentService.sendPrivateFile(user.userId(), peer.userId(), file)
                 .whenComplete((result, error) -> runOnFxThread(() -> {
                     transferInProgress = false;
                     if (error != null) {

@@ -17,10 +17,12 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -217,6 +219,7 @@ public class PrivateChatService {
     private final AppProperties appProperties;
     private final long maxFileSizeBytes;
     private final PeerTrustStore peerTrustStore;
+    private final PeerLookupGateway peerLookupGateway;
 
     private final Map<SSLSocket, ConnectionState> connections = new ConcurrentHashMap<>();
     private final Set<Thread> readerThreads = ConcurrentHashMap.newKeySet();
@@ -227,15 +230,23 @@ public class PrivateChatService {
     private volatile String authenticatedUserId;
 
     public PrivateChatService(PrivateTlsPeer peer, AppProperties appProperties) {
-        this(peer, appProperties, PeerTrustStore.inMemory());
+        this(peer, appProperties, PeerTrustStore.inMemory(), null);
     }
 
     public PrivateChatService(PrivateTlsPeer peer,
                               AppProperties appProperties,
                               PeerTrustStore peerTrustStore) {
+        this(peer, appProperties, peerTrustStore, null);
+    }
+
+    public PrivateChatService(PrivateTlsPeer peer,
+                              AppProperties appProperties,
+                              PeerTrustStore peerTrustStore,
+                              PeerLookupGateway peerLookupGateway) {
         this.peer = Objects.requireNonNull(peer, "PrivateTlsPeer must not be null");
         this.appProperties = Objects.requireNonNull(appProperties, "AppProperties must not be null");
         this.peerTrustStore = Objects.requireNonNull(peerTrustStore, "PeerTrustStore must not be null");
+        this.peerLookupGateway = peerLookupGateway;
         this.maxFileSizeBytes = Math.min(
                 PrivateFileTransfer.MAX_FILE_SIZE_BYTES,
                 appProperties.getFiles().getMaxSizeBytes());
@@ -453,8 +464,33 @@ public class PrivateChatService {
         return socket;
     }
 
-    /** Sends private text after confirming the remote certificate pin for recipientUserId. */
+    /** Resolves the recipient through Member 2 before opening the direct TLS connection. */
     public CompletableFuture<TransferResult> sendPrivateText(
+            String senderId, String recipientUserId, String text) {
+        if (text == null || text.isBlank()) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("Message must not be blank"));
+        }
+        byte[] content = text.getBytes(StandardCharsets.UTF_8);
+        if (content.length > MAX_PRIVATE_TEXT_BYTES) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException(
+                    "Private text exceeds the 64 KiB limit"));
+        }
+        return submitPrivateTransferUsingLookup(senderId, recipientUserId,
+                PrivateFrame.TransferType.TEXT, null, content);
+    }
+
+    /** Resolves the recipient through Member 2 before opening the direct TLS connection. */
+    public CompletableFuture<TransferResult> sendPrivateFile(
+            String senderId, String recipientUserId, Path sourceFile) {
+        if (sourceFile == null) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("File must not be null"));
+        }
+        return submitPrivateTransferUsingLookup(senderId, recipientUserId,
+                PrivateFrame.TransferType.FILE, sourceFile, null);
+    }
+
+    /** Direct-endpoint overload retained for package-level transport tests. */
+    CompletableFuture<TransferResult> sendPrivateText(
             String host, int port, String senderId, String recipientUserId, String text) {
         if (text == null || text.isBlank()) {
             return CompletableFuture.failedFuture(new IllegalArgumentException("Message must not be blank"));
@@ -468,14 +504,78 @@ public class PrivateChatService {
                 PrivateFrame.TransferType.TEXT, null, content);
     }
 
-    /** Sends a preflighted private file after confirming the remote certificate pin. */
-    public CompletableFuture<TransferResult> sendPrivateFile(
+    /** Direct-endpoint overload retained for package-level transport tests. */
+    CompletableFuture<TransferResult> sendPrivateFile(
             String host, int port, String senderId, String recipientUserId, Path sourceFile) {
         if (sourceFile == null) {
             return CompletableFuture.failedFuture(new IllegalArgumentException("File must not be null"));
         }
         return submitPrivateTransfer(host, port, senderId, recipientUserId,
                 PrivateFrame.TransferType.FILE, sourceFile, null);
+    }
+
+    private CompletableFuture<TransferResult> submitPrivateTransferUsingLookup(
+            String senderId, String recipientUserId, PrivateFrame.TransferType type,
+            Path sourceFile, byte[] textBytes) {
+        if (!running) {
+            return CompletableFuture.failedFuture(
+                    new IllegalStateException("PrivateChatService is not running"));
+        }
+        if (senderId == null || senderId.isBlank()
+                || senderId.getBytes(StandardCharsets.UTF_8).length > PrivateFrameCodec.MAX_SENDER_ID_BYTES) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("Invalid sender ID"));
+        }
+        if (!senderId.trim().equals(authenticatedUserId)) {
+            return CompletableFuture.failedFuture(new SecurityException(
+                    "Sender ID does not match the authenticated local session"));
+        }
+        if (recipientUserId == null || recipientUserId.isBlank()
+                || recipientUserId.getBytes(StandardCharsets.UTF_8).length
+                        > PrivateFrameCodec.MAX_SENDER_ID_BYTES) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("Invalid recipient user ID"));
+        }
+        if (peerLookupGateway == null) {
+            return CompletableFuture.failedFuture(
+                    new IllegalStateException("Peer lookup service is unavailable"));
+        }
+
+        ExecutorService executor = outboundExecutor;
+        if (executor == null || executor.isShutdown()) {
+            return CompletableFuture.failedFuture(
+                    new IllegalStateException("PrivateChatService outbound worker is unavailable"));
+        }
+
+        CompletableFuture<TransferResult> completion = new CompletableFuture<>();
+        try {
+            executor.execute(() -> {
+                try {
+                    CompletableFuture<PeerEndpoint> lookup =
+                            peerLookupGateway.lookup(recipientUserId.trim());
+                    if (lookup == null) {
+                        throw new IllegalStateException("Peer lookup returned no result");
+                    }
+                    PeerEndpoint endpoint = lookup.get(5, TimeUnit.SECONDS);
+                    if (endpoint == null || !endpoint.isPlausible()) {
+                        throw new IllegalStateException("Peer lookup returned an invalid endpoint");
+                    }
+                    runPrivateTransfer(endpoint.host().trim(), endpoint.tlsPort(),
+                            senderId.trim(), recipientUserId.trim(), type,
+                            sourceFile, textBytes, completion);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    completion.completeExceptionally(new IOException("Peer lookup interrupted", e));
+                } catch (ExecutionException e) {
+                    completion.completeExceptionally(e.getCause() == null ? e : e.getCause());
+                } catch (TimeoutException e) {
+                    completion.completeExceptionally(new TimeoutException("Peer lookup timed out"));
+                } catch (RuntimeException e) {
+                    completion.completeExceptionally(e);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            completion.completeExceptionally(e);
+        }
+        return completion;
     }
 
     private CompletableFuture<TransferResult> submitPrivateTransfer(

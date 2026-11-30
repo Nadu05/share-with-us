@@ -1,6 +1,10 @@
 package com.sharewithus.transfer;
 
 import com.sharewithus.config.AppProperties;
+import com.sharewithus.common.MessageType;
+import com.sharewithus.control.ControlPayloads;
+import com.sharewithus.control.NioControlClient;
+import com.sharewithus.control.NioControlServer;
 import com.sharewithus.crypto.CryptoHelper;
 import com.sharewithus.crypto.TlsKeyStoreManager;
 import org.junit.jupiter.api.AfterEach;
@@ -15,9 +19,14 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.SecureRandom;
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -32,27 +41,55 @@ class PrivateChatServiceE2ETest {
     private PrivateChatService bob;
     private final List<PrivateChatService.ReceivedFileSummary> receivedFiles =
             new CopyOnWriteArrayList<>();
+    private final List<PrivateChatService.ReceivedFileSummary> aliceReceivedFiles =
+            new CopyOnWriteArrayList<>();
     private final AtomicReference<String> receivedText = new AtomicReference<>();
     private final AtomicReference<String> receivedSender = new AtomicReference<>();
+    private final AtomicReference<String> aliceReceivedText = new AtomicReference<>();
+    private final AtomicReference<String> aliceReceivedSender = new AtomicReference<>();
     private final AtomicReference<PrivateFrame.AckStatus> receivedAck = new AtomicReference<>();
     private CountDownLatch textReceived;
     private CountDownLatch fileReceived;
+    private CountDownLatch aliceTextReceived;
+    private CountDownLatch aliceFileReceived;
     private CountDownLatch ackReceived;
     private Path bobStorage;
     private PeerTrustStore aliceTrust;
     private PeerTrustStore bobTrust;
+    private final AtomicReference<PeerLookupGateway> aliceLookup = new AtomicReference<>();
+    private final AtomicReference<String> lookedUpRecipient = new AtomicReference<>();
+    private final AtomicInteger lookupCalls = new AtomicInteger();
+    private final AtomicInteger bobLookupCalls = new AtomicInteger();
 
     @BeforeEach
     void startPeers() throws Exception {
         aliceTrust = PeerTrustStore.inMemory();
         bobTrust = PeerTrustStore.inMemory();
-        alice = createService("alice", 0, aliceTrust);
-        bob = createService("bob", 0, bobTrust);
+        aliceLookup.set(userId -> {
+            lookedUpRecipient.set(userId);
+            lookupCalls.incrementAndGet();
+            if (!"bob-id".equals(userId)) {
+                return CompletableFuture.failedFuture(
+                        new IllegalStateException("Peer endpoint not found for user: " + userId));
+            }
+            return CompletableFuture.completedFuture(new PeerEndpoint("127.0.0.1", bob.getPort()));
+        });
+        alice = createService("alice", 0, aliceTrust, userId -> aliceLookup.get().lookup(userId));
+        bob = createService("bob", 0, bobTrust, userId -> {
+            bobLookupCalls.incrementAndGet();
+            if (!"alice-id".equals(userId)) {
+                return CompletableFuture.failedFuture(
+                        new IllegalStateException("Peer endpoint not found for user: " + userId));
+            }
+            return CompletableFuture.completedFuture(new PeerEndpoint("127.0.0.1", alice.getPort()));
+        });
         bobStorage = tempDir.resolve("bob");
         alice.startForAuthenticatedUser("alice-id");
         bob.startForAuthenticatedUser("bob-id");
         textReceived = new CountDownLatch(1);
         fileReceived = new CountDownLatch(3);
+        aliceTextReceived = new CountDownLatch(1);
+        aliceFileReceived = new CountDownLatch(1);
         ackReceived = new CountDownLatch(1);
 
         bob.setStatusListener(new PrivateChatService.StatusListener() {
@@ -89,6 +126,21 @@ class PrivateChatServiceE2ETest {
                 receivedAck.set(status);
                 ackReceived.countDown();
             }
+
+            @Override
+            public void onPrivateTextReceived(javax.net.ssl.SSLSocket socket, String senderId, String text) {
+                aliceReceivedSender.set(senderId);
+                aliceReceivedText.set(text);
+                aliceTextReceived.countDown();
+            }
+
+            @Override
+            public void onPrivateFileReceived(
+                    javax.net.ssl.SSLSocket socket,
+                    PrivateChatService.ReceivedFileSummary summary) {
+                aliceReceivedFiles.add(summary);
+                aliceFileReceived.countDown();
+            }
         });
     }
 
@@ -108,7 +160,7 @@ class PrivateChatServiceE2ETest {
         assertThat(bob.getPort()).isPositive();
 
         PrivateChatService.TransferResult textResult = alice.sendPrivateText(
-                "127.0.0.1", bob.getPort(), "alice-id", "bob-id", "Hello from Alice")
+                "alice-id", "bob-id", "Hello from Alice")
                 .get(10, TimeUnit.SECONDS);
         assertThat(textResult.acknowledged()).isTrue();
         assertThat(textReceived.await(5, TimeUnit.SECONDS)).isTrue();
@@ -120,18 +172,18 @@ class PrivateChatServiceE2ETest {
         Path normal = tempDir.resolve("duplicate.txt");
         Files.writeString(normal, "verified private file");
         PrivateChatService.TransferResult normalResult = alice.sendPrivateFile(
-                "127.0.0.1", bob.getPort(), "alice-id", "bob-id", normal)
+                "alice-id", "bob-id", normal)
                 .get(10, TimeUnit.SECONDS);
         assertThat(normalResult.acknowledged()).isTrue();
 
         PrivateChatService.TransferResult duplicateResult = alice.sendPrivateFile(
-                "127.0.0.1", bob.getPort(), "alice-id", "bob-id", normal)
+                "alice-id", "bob-id", normal)
                 .get(10, TimeUnit.SECONDS);
         assertThat(duplicateResult.acknowledged()).isTrue();
 
         Path empty = Files.createFile(tempDir.resolve("empty.txt"));
         PrivateChatService.TransferResult emptyResult = alice.sendPrivateFile(
-                "127.0.0.1", bob.getPort(), "alice-id", "bob-id", empty)
+                "alice-id", "bob-id", empty)
                 .get(10, TimeUnit.SECONDS);
         assertThat(emptyResult.acknowledged()).isTrue();
         assertThat(fileReceived.await(5, TimeUnit.SECONDS))
@@ -145,6 +197,108 @@ class PrivateChatServiceE2ETest {
         assertThat(Files.size(receivedFiles.get(2).publishedPath())).isZero();
         assertThat(receivedFiles.get(2).sha256Hex())
                 .isEqualTo(new CryptoHelper().computeSha256(new byte[0]));
+
+        PrivateChatService.TransferResult replyText = bob.sendPrivateText(
+                "bob-id", "alice-id", "Hello from Bob").get(10, TimeUnit.SECONDS);
+        assertThat(replyText.acknowledged()).isTrue();
+        assertThat(aliceTextReceived.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(aliceReceivedSender.get()).isEqualTo("bob-id");
+        assertThat(aliceReceivedText.get()).isEqualTo("Hello from Bob");
+
+        Path replyFile = tempDir.resolve("reply.txt");
+        Files.writeString(replyFile, "verified reply from Bob");
+        PrivateChatService.TransferResult replyFileResult = bob.sendPrivateFile(
+                "bob-id", "alice-id", replyFile).get(10, TimeUnit.SECONDS);
+        assertThat(replyFileResult.acknowledged()).isTrue();
+        assertThat(aliceFileReceived.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(aliceReceivedFiles).hasSize(1);
+        assertThat(Files.readString(aliceReceivedFiles.get(0).publishedPath()))
+                .isEqualTo("verified reply from Bob");
+
+        assertThat(lookupCalls).hasValue(4);
+        assertThat(bobLookupCalls).hasValue(2);
+        assertThat(lookedUpRecipient).hasValue("bob-id");
+    }
+
+    @Test
+    void roomHostSeesLookupMetadataButNotPrivateTextOrFilePayload() throws Exception {
+        NioControlServer roomHost = new NioControlServer(0);
+        CountDownLatch lookupReceived = new CountDownLatch(2);
+        List<MessageType> hostFrameTypes = new CopyOnWriteArrayList<>();
+        List<String> hostPayloads = new CopyOnWriteArrayList<>();
+        AtomicReference<ControlPayloads.PeerLookupPayload> lookupRequest = new AtomicReference<>();
+
+        for (MessageType type : MessageType.values()) {
+            roomHost.registerHandler(type, (session, frame) -> {
+                hostFrameTypes.add(frame.type());
+                hostPayloads.add(frame.payloadAsUtf8());
+                if (frame.type() == MessageType.PEER_LOOKUP) {
+                    ControlPayloads.PeerLookupPayload request = ControlPayloads.fromJsonBytes(
+                            frame.payload(), ControlPayloads.PeerLookupPayload.class);
+                    lookupRequest.set(request);
+                    ControlPayloads.PeerLookupPayload response =
+                            ControlPayloads.PeerLookupPayload.responseFound(
+                                    request.correlationId(), request.roomId(), request.targetUserId(),
+                                    "127.0.0.1", bob.getPort());
+                    roomHost.sendToSession(session, MessageType.PEER_LOOKUP,
+                            ControlPayloads.toJsonBytes(response));
+                    lookupReceived.countDown();
+                }
+            });
+        }
+
+        roomHost.start();
+        try (NioControlClient lookupClient = new NioControlClient()) {
+            TcpPeerLookupGateway hostLookup = new TcpPeerLookupGateway(lookupClient);
+            lookupClient.connect("127.0.0.1", roomHost.getBoundPort());
+            aliceLookup.set(hostLookup);
+
+            String privateText = "text-that-must-not-reach-room-host";
+            PrivateChatService.TransferResult textResult = alice.sendPrivateText(
+                    "alice-id", "bob-id", privateText).get(10, TimeUnit.SECONDS);
+            assertThat(textResult.acknowledged()).isTrue();
+            assertThat(textReceived.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(receivedText.get()).isEqualTo(privateText);
+
+            String privateFileContents = "file-content-that-must-not-reach-room-host";
+            Path privateFile = tempDir.resolve("private-host-blind.txt");
+            Files.writeString(privateFile, privateFileContents);
+            PrivateChatService.TransferResult fileResult = alice.sendPrivateFile(
+                    "alice-id", "bob-id", privateFile).get(10, TimeUnit.SECONDS);
+            assertThat(fileResult.acknowledged()).isTrue();
+            waitUntil(() -> receivedFiles.size() == 1);
+            assertThat(Files.readString(receivedFiles.get(0).publishedPath()))
+                    .isEqualTo(privateFileContents);
+            assertThat(lookupReceived.await(5, TimeUnit.SECONDS)).isTrue();
+
+            assertThat(lookupRequest.get().requesterUserId()).isEqualTo("alice-id");
+            assertThat(lookupRequest.get().targetUserId()).isEqualTo("bob-id");
+            assertThat(hostFrameTypes).hasSize(2);
+            assertThat(hostFrameTypes).containsOnly(MessageType.PEER_LOOKUP);
+            assertThat(hostPayloads).hasSize(2);
+            assertThat(hostPayloads)
+                    .noneMatch(payload -> payload.contains(privateText)
+                            || payload.contains(privateFileContents));
+        } finally {
+            roomHost.stop();
+        }
+    }
+
+    @Test
+    void lookupFailureDoesNotOpenAConnection() {
+        aliceLookup.set(userId -> {
+            lookedUpRecipient.set(userId);
+            lookupCalls.incrementAndGet();
+            return CompletableFuture.failedFuture(
+                    new IllegalStateException("Target peer not found in room"));
+        });
+
+        assertThatThrownBy(() -> alice.sendPrivateText(
+                "alice-id", "missing-peer", "not delivered").get(5, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(IllegalStateException.class)
+                .hasRootCauseMessage("Target peer not found in room");
+        assertThat(alice.activeConnectionCount()).isZero();
+        assertThat(lookedUpRecipient).hasValue("missing-peer");
     }
 
     @Test
@@ -174,15 +328,6 @@ class PrivateChatServiceE2ETest {
                     String claimedUserId, String fingerprint, String previousFingerprint) {
                 return java.util.concurrent.CompletableFuture.completedFuture(false);
             }
-
-            @Test
-            void refusesToSendWhenCallerSenderIdDoesNotMatchAuthenticatedSession() throws Exception {
-                assertThatThrownBy(() -> alice.sendPrivateText(
-                        "127.0.0.1", bob.getPort(), "forged-id", "bob-id", "must not send")
-                        .join())
-                        .hasCauseInstanceOf(SecurityException.class);
-                assertThat(receivedText.get()).isNull();
-            }
         });
 
         PrivateChatService.TransferResult result = alice.sendPrivateText(
@@ -192,6 +337,15 @@ class PrivateChatServiceE2ETest {
         assertThat(result.status()).isEqualTo(PrivateFrame.AckStatus.FAILED_SECURITY);
         assertThat(receivedText.get()).isNull();
         assertThat(bobTrust.findFingerprint("alice-id")).isEmpty();
+    }
+
+    @Test
+    void refusesToSendWhenCallerSenderIdDoesNotMatchAuthenticatedSession() {
+        assertThatThrownBy(() -> alice.sendPrivateText(
+                "127.0.0.1", bob.getPort(), "forged-id", "bob-id", "must not send")
+                .join())
+                .hasCauseInstanceOf(SecurityException.class);
+        assertThat(receivedText.get()).isNull();
     }
 
     @Test
@@ -259,7 +413,7 @@ class PrivateChatServiceE2ETest {
     }
 
     private PrivateChatService createService(
-            String name, int port, PeerTrustStore trustStore) throws Exception {
+            String name, int port, PeerTrustStore trustStore, PeerLookupGateway lookupGateway) throws Exception {
         AppProperties properties = new AppProperties();
         properties.getPorts().setTls(port);
         properties.getSecurity().setTransferTimeoutMs(2_000);
@@ -272,7 +426,7 @@ class PrivateChatServiceE2ETest {
         PrivateFrameCodec codec = new PrivateFrameCodec(properties);
         PrivateTlsPeer peer = new PrivateTlsPeer(properties, codec,
                 keyStore.createSslContext(trustManagers));
-        return new PrivateChatService(peer, properties, trustStore);
+        return new PrivateChatService(peer, properties, trustStore, lookupGateway);
     }
 
     private static int findClosedPort() throws IOException {
@@ -298,5 +452,43 @@ class PrivateChatServiceE2ETest {
             Thread.sleep(10);
         }
         assertThat(condition.getAsBoolean()).isTrue();
+    }
+
+    private static final class TcpPeerLookupGateway implements PeerLookupGateway {
+        private final NioControlClient client;
+        private final Map<String, CompletableFuture<PeerEndpoint>> pending = new ConcurrentHashMap<>();
+
+        private TcpPeerLookupGateway(NioControlClient client) {
+            this.client = client;
+            client.registerHandler(MessageType.PEER_LOOKUP, (session, frame) -> {
+                ControlPayloads.PeerLookupPayload response = ControlPayloads.fromJsonBytes(
+                        frame.payload(), ControlPayloads.PeerLookupPayload.class);
+                CompletableFuture<PeerEndpoint> future = pending.remove(response.correlationId());
+                if (future == null) {
+                    return;
+                }
+                if (response.found()) {
+                    future.complete(new PeerEndpoint(response.targetIp(), response.targetTlsPort()));
+                } else {
+                    future.completeExceptionally(new IllegalStateException(response.error()));
+                }
+            });
+        }
+
+        @Override
+        public CompletableFuture<PeerEndpoint> lookup(String userId) {
+            String correlationId = UUID.randomUUID().toString();
+            CompletableFuture<PeerEndpoint> result = new CompletableFuture<>();
+            pending.put(correlationId, result);
+            try {
+                client.send(MessageType.PEER_LOOKUP, ControlPayloads.toJsonBytes(
+                        ControlPayloads.PeerLookupPayload.request(
+                                correlationId, "room-1", "alice-id", userId)));
+            } catch (RuntimeException e) {
+                pending.remove(correlationId);
+                result.completeExceptionally(e);
+            }
+            return result;
+        }
     }
 }

@@ -3,6 +3,9 @@ package com.sharewithus.ui;
 import com.sharewithus.common.ShellHost;
 import com.sharewithus.common.ShellSection;
 import com.sharewithus.config.AppProperties;
+import com.sharewithus.control.Room;
+import com.sharewithus.control.RoomMember;
+import com.sharewithus.control.RoomService;
 import com.sharewithus.config.PrivateChatConfig;
 import com.sharewithus.crypto.TlsKeyStoreManager;
 import com.sharewithus.saved.SaveOutcome;
@@ -14,6 +17,9 @@ import javafx.scene.control.Label;
 import javafx.application.Platform;
 import javafx.scene.Node;
 import javafx.scene.Parent;
+import javafx.scene.control.Button;
+import javafx.scene.layout.HBox;
+import javafx.scene.layout.VBox;
 import javafx.stage.Stage;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
@@ -591,7 +597,7 @@ class PrivateChatViewRegistrarTest {
 
             assertThat(lookupCalled.await(5, TimeUnit.SECONDS)).isTrue();
             CountDownLatch endpointStatus = awaitLabelText(
-                    controllerLabel(controller, "connectionStatusLabel"), "connection blocked");
+                    controllerLabel(controller, "connectionStatusLabel"), "sends perform a fresh lookup");
             assertThat(endpointStatus.await(5, TimeUnit.SECONDS)).isTrue();
             onFxThread(() -> null);
 
@@ -966,6 +972,37 @@ class PrivateChatViewRegistrarTest {
             assertThat(card.isVisible()).isFalse();
             c.dispose();
         }
+    }
+
+    @Test
+    @DisplayName("Member List Private DM button stages recipient and opens Direct Chats")
+    void memberListPrivateDmButton_stagesRecipientAndNavigatesToDirectChats() throws Exception {
+        ShellHost shellHost = mock(ShellHost.class);
+        PrivateChatRecipientSelection selection = new PrivateChatRecipientSelection();
+        JoinRequestsController controller = new JoinRequestsController(
+                mock(RoomService.class), null, null, selection, shellHost);
+        Room room = new Room(
+                "room-1", "Test Room", "ABC123", "host-id", "Host",
+                "127.0.0.1", 5000, 20, Instant.now());
+        RoomMember recipient = new RoomMember(
+                "member-1", "room-1", "peer-9", "Carol",
+                "127.0.0.1", 5001, Instant.now());
+
+        java.lang.reflect.Method buildMemberRow = JoinRequestsController.class.getDeclaredMethod(
+                "buildMemberRow", Room.class, RoomMember.class, String.class, boolean.class);
+        buildMemberRow.setAccessible(true);
+        VBox row = onFxThread(() -> (VBox) buildMemberRow.invoke(
+                controller, room, recipient, "local-user", false));
+        Button privateDmButton = (Button) ((HBox) row.getChildren().get(1)).getChildren().get(0);
+
+        onFxThread(() -> {
+            privateDmButton.fire();
+            return null;
+        });
+
+        assertThat(selection.consume())
+                .isEqualTo(new PrivateChatRecipientSelection.Selection("peer-9", "Carol"));
+        verify(shellHost).navigateTo(ShellSection.DIRECT_CHATS);
     }
 
     @Test

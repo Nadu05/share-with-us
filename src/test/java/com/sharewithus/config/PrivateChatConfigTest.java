@@ -4,6 +4,7 @@ import com.sharewithus.crypto.TlsKeyStoreManager;
 import com.sharewithus.transfer.PrivateChatService;
 import com.sharewithus.transfer.PrivateFrameCodec;
 import com.sharewithus.transfer.PrivateTlsPeer;
+import com.sharewithus.transfer.PeerLookupGateway;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -40,6 +41,9 @@ class PrivateChatConfigTest {
                 new TlsKeyStoreManager(
                         java.nio.file.Path.of(props.getSecurity().getKeystorePath()),
                         "test-only-password".toCharArray()));
+        ctx.getBeanFactory().registerSingleton("peerLookupGateway",
+                (PeerLookupGateway) userId -> java.util.concurrent.CompletableFuture.failedFuture(
+                        new IllegalStateException("No peer configured in this test")));
         ctx.refresh();
         return ctx;
     }

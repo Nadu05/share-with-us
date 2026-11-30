@@ -6,6 +6,7 @@ import com.sharewithus.transfer.PrivateChatService;
 import com.sharewithus.transfer.PrivateFrameCodec;
 import com.sharewithus.transfer.PrivateTlsPeer;
 import com.sharewithus.transfer.PeerTrustStore;
+import com.sharewithus.transfer.PeerLookupGateway;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Lazy;
@@ -28,9 +29,8 @@ import javax.net.ssl.TrustManager;
  * application shutdown closes the TLS listener, active sockets, and reader
  * threads.
  *
- * The current branch has no concrete Member 2 {@code PeerLookupGateway} bean;
- * this configuration intentionally does not declare a duplicate or fallback
- * lookup implementation.
+ * Member 2's {@code RoomService} supplies the {@code PeerLookupGateway}
+ * implementation used to resolve each recipient before a direct transfer.
  */
 @Configuration
 public class PrivateChatConfig {
@@ -63,7 +63,9 @@ public class PrivateChatConfig {
     @Lazy
     public PrivateChatService privateChatService(PrivateTlsPeer privateTlsPeer,
                                                  AppProperties appProperties,
-                                                 PeerTrustStore peerTrustStore) {
-        return new PrivateChatService(privateTlsPeer, appProperties, peerTrustStore);
+                                                 PeerTrustStore peerTrustStore,
+                                                 PeerLookupGateway peerLookupGateway) {
+        return new PrivateChatService(
+                privateTlsPeer, appProperties, peerTrustStore, peerLookupGateway);
     }
 }
