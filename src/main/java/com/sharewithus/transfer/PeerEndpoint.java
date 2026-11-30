@@ -4,7 +4,7 @@ import java.util.Objects;
 
 /**
  * Resolved endpoint for a direct P2P private connection, as returned by a
- * peer-lookup mechanism (Member 2 PEER_LOOKUP, once its contract exists).
+ * peer-lookup mechanism (Member 2 PEER_LOOKUP).
  *
  * <p>This is NOT proof of identity or reachability — it is only the address
  * the lookup layer claims the recipient is listening on.</p>

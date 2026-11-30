@@ -1,15 +1,19 @@
 package com.sharewithus.config;
 
 import com.sharewithus.crypto.TlsKeyStoreManager;
+import com.sharewithus.crypto.ProvisionalSelfSignedTrustManager;
 import com.sharewithus.transfer.PrivateChatService;
 import com.sharewithus.transfer.PrivateFrameCodec;
 import com.sharewithus.transfer.PrivateTlsPeer;
+import com.sharewithus.transfer.PeerTrustStore;
+import com.sharewithus.transfer.PeerLookupGateway;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Lazy;
 
 import java.io.IOException;
 import java.security.GeneralSecurityException;
+import javax.net.ssl.TrustManager;
 
 /**
  * Member 4 Spring wiring for the direct P2P private transfer stack.
@@ -18,12 +22,15 @@ import java.security.GeneralSecurityException;
  * and therefore no PKCS12 keystore is generated/loaded and no TCP 5001 socket
  * is bound — merely because the application context starts. The chain
  * {@code PrivateChatService -> PrivateTlsPeer -> SSLContext -> keystore} is
- * only built when {@link PrivateChatService} is first requested (e.g. when the
- * user starts the private listener from the UI).
+ * only built when the authenticated {@code NetworkLifecycleListener} requests
+ * {@link PrivateChatService}; the TLS listener is not bound before login.
  *
  * {@code PrivateChatService.stop()} is registered as the bean destroy method so
  * application shutdown closes the TLS listener, active sockets, and reader
  * threads.
+ *
+ * Member 2's {@code RoomService} supplies the {@code PeerLookupGateway}
+ * implementation used to resolve each recipient before a direct transfer.
  */
 @Configuration
 public class PrivateChatConfig {
@@ -40,13 +47,25 @@ public class PrivateChatConfig {
                                          PrivateFrameCodec privateFrameCodec,
                                          TlsKeyStoreManager keyStoreManager)
             throws GeneralSecurityException, IOException {
-        return new PrivateTlsPeer(appProperties, privateFrameCodec, keyStoreManager);
+        TrustManager[] trustManagers = {new ProvisionalSelfSignedTrustManager()};
+        return new PrivateTlsPeer(appProperties, privateFrameCodec,
+                keyStoreManager.createSslContext(trustManagers));
+    }
+
+    @Bean
+    @Lazy
+    public PeerTrustStore peerTrustStore(AppProperties appProperties) throws IOException {
+        return new PeerTrustStore(java.nio.file.Path.of(
+                appProperties.getSecurity().getPeerTrustPath()));
     }
 
     @Bean(destroyMethod = "stop")
     @Lazy
     public PrivateChatService privateChatService(PrivateTlsPeer privateTlsPeer,
-                                                 AppProperties appProperties) {
-        return new PrivateChatService(privateTlsPeer, appProperties);
+                                                 AppProperties appProperties,
+                                                 PeerTrustStore peerTrustStore,
+                                                 PeerLookupGateway peerLookupGateway) {
+        return new PrivateChatService(
+                privateTlsPeer, appProperties, peerTrustStore, peerLookupGateway);
     }
 }

@@ -5,19 +5,21 @@ import java.util.concurrent.CompletableFuture;
 /**
  * Integration boundary for resolving a recipient's direct-P2P endpoint.
  *
- * <p><b>Owner contract (Member 2):</b> a future implementation should wrap the
- * approved PEER_LOOKUP ({@code 0x06}) request/response on the TCP 5000 control
- * channel and complete the future with the recipient's current IP and TLS
- * port. Until Member 2 publishes that API, no production bean of this type
- * exists and the private-chat UI falls back to manual host/port entry.</p>
+ * <p>Member 2's {@code RoomService} implements this boundary by sending and
+ * correlating the approved PEER_LOOKUP ({@code 0x06}) request/response on the
+ * TCP 5000 control channel.</p>
  *
- * <p>Implementations must:</p>
+ * <p>Implementations should:</p>
  * <ul>
- *   <li>complete exceptionally on unknown/offline recipient, timeout, or
- *       protocol error — never return a guessed endpoint;</li>
- *   <li>not block the calling thread;</li>
+ *   <li>complete exceptionally for definitive lookup failures, transport
+ *       timeouts, and protocol errors;</li>
  *   <li>treat the result as unverified addressing data only.</li>
  * </ul>
+ *
+ * <p>A lookup implementation may perform synchronous local repository work
+ * before returning its future, so UI callers must invoke it away from the
+ * JavaFX Application Thread. The current protocol does not report offline
+ * status separately from not-found.</p>
  */
 public interface PeerLookupGateway {
 

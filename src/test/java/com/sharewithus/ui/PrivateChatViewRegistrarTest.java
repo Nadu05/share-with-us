@@ -3,31 +3,51 @@ package com.sharewithus.ui;
 import com.sharewithus.common.ShellHost;
 import com.sharewithus.common.ShellSection;
 import com.sharewithus.config.AppProperties;
+import com.sharewithus.control.Room;
+import com.sharewithus.control.RoomMember;
+import com.sharewithus.control.RoomService;
 import com.sharewithus.config.PrivateChatConfig;
 import com.sharewithus.crypto.TlsKeyStoreManager;
+import com.sharewithus.saved.SaveOutcome;
+import com.sharewithus.saved.SavedItemService;
 import com.sharewithus.transfer.PrivateChatService;
+import com.sharewithus.transfer.PeerEndpoint;
+import com.sharewithus.transfer.PeerLookupGateway;
+import javafx.scene.control.Label;
 import javafx.application.Platform;
 import javafx.scene.Node;
 import javafx.scene.Parent;
+import javafx.scene.control.Button;
+import javafx.scene.layout.HBox;
+import javafx.scene.layout.VBox;
 import javafx.stage.Stage;
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.ArgumentCaptor;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.net.ConnectException;
+import java.time.Instant;
+import java.util.concurrent.CompletableFuture;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /**
  * Verifies {@link PrivateChatViewRegistrar} registers DIRECT_CHATS and that
@@ -45,8 +65,23 @@ class PrivateChatViewRegistrarTest {
     private static final class StubPresenceService
             extends com.sharewithus.discovery.PresenceService {
         private volatile com.sharewithus.discovery.model.PeerStatus status;
+        private final CopyOnWriteArrayList<Runnable> listeners = new CopyOnWriteArrayList<>();
         StubPresenceService(AppProperties props) { super(props); }
-        void setStatus(com.sharewithus.discovery.model.PeerStatus s) { status = s; }
+        void setStatus(com.sharewithus.discovery.model.PeerStatus s) {
+            status = s;
+            listeners.forEach(Runnable::run);
+        }
+        int listenerCount() { return listeners.size(); }
+        @Override public void addPresenceListener(Runnable listener) {
+            super.addPresenceListener(listener);
+            if (listener != null) {
+                listeners.addIfAbsent(listener);
+            }
+        }
+        @Override public void removePresenceListener(Runnable listener) {
+            super.removePresenceListener(listener);
+            listeners.remove(listener);
+        }
         @Override public java.util.Optional<com.sharewithus.discovery.model.PeerStatus> getPeerStatus(String userId) {
             return java.util.Optional.ofNullable(status);
         }
@@ -70,6 +105,16 @@ class PrivateChatViewRegistrarTest {
     }
 
     private AnnotationConfigApplicationContext minimalContext() {
+        return minimalContext(null);
+    }
+
+    private AnnotationConfigApplicationContext minimalContext(PeerLookupGateway lookupGateway) {
+        return minimalContext(lookupGateway, null);
+    }
+
+    private AnnotationConfigApplicationContext minimalContext(
+            PeerLookupGateway lookupGateway,
+            SavedItemService savedItemService) {
         AppProperties props = new AppProperties();
         props.getSecurity().setKeystorePath(tempDir.resolve("registrar-test.p12").toString());
         props.getPorts().setTls(0);
@@ -97,25 +142,98 @@ class PrivateChatViewRegistrarTest {
         ctx.getBeanFactory().registerSingleton("presenceService", presenceStub);
         recipientSelection = new PrivateChatRecipientSelection();
         ctx.getBeanFactory().registerSingleton("privateChatRecipientSelection", recipientSelection);
+        if (lookupGateway != null) {
+            ctx.getBeanFactory().registerSingleton("peerLookupGateway", lookupGateway);
+        }
+        if (savedItemService != null) {
+            ctx.getBeanFactory().registerSingleton("savedItemService", savedItemService);
+        }
         ctx.refresh();
         return ctx;
     }
 
-    @BeforeAll
+    private PrivateChatController loadPrivateChatController(AnnotationConfigApplicationContext ctx)
+            throws Exception {
+        AtomicReference<Object> controllerRef = new AtomicReference<>();
+        onFxThread(() -> {
+            try {
+                javafx.fxml.FXMLLoader loader = new javafx.fxml.FXMLLoader(
+                        getClass().getResource("/fxml/PrivateChatView.fxml"));
+                loader.setControllerFactory(ctx::getBean);
+                loader.load();
+                controllerRef.set(loader.getController());
+            } catch (java.io.IOException e) {
+                throw new IllegalStateException(e);
+            }
+            return null;
+        });
+        return (PrivateChatController) controllerRef.get();
+    }
+
+    private static void invokeConnect(PrivateChatController controller) throws Exception {
+        onFxThread(() -> {
+            java.lang.reflect.Method method = PrivateChatController.class.getDeclaredMethod("handleConnect");
+            method.setAccessible(true);
+            method.invoke(controller);
+            return null;
+        });
+    }
+
+    private static Label controllerLabel(PrivateChatController controller, String fieldName) throws Exception {
+        return controllerField(controller, fieldName, Label.class);
+    }
+
+    private static <T> T controllerField(PrivateChatController controller, String fieldName, Class<T> type)
+            throws Exception {
+        java.lang.reflect.Field field = PrivateChatController.class.getDeclaredField(fieldName);
+        field.setAccessible(true);
+        return type.cast(field.get(controller));
+    }
+
+    private static void setControllerService(PrivateChatController controller, PrivateChatService service)
+            throws Exception {
+        java.lang.reflect.Field field = PrivateChatController.class.getDeclaredField("service");
+        field.setAccessible(true);
+        field.set(controller, service);
+    }
+
+    private static CountDownLatch awaitLabelText(Label label, String expectedText) throws Exception {
+        CountDownLatch latch = new CountDownLatch(1);
+        onFxThread(() -> {
+            label.textProperty().addListener((observable, oldText, newText) -> {
+                if (newText != null && newText.contains(expectedText)) {
+                    latch.countDown();
+                }
+            });
+            if (label.getText() != null && label.getText().contains(expectedText)) {
+                latch.countDown();
+            }
+            return null;
+        });
+        return latch;
+    }
+
+        @BeforeAll
     static void startupFx() throws Exception {
         CountDownLatch latch = new CountDownLatch(1);
-        try {
-            Platform.startup(latch::countDown);
-        } catch (IllegalStateException alreadyStarted) {
-            latch.countDown();
-        }
+        Thread fx = new Thread(() -> {
+            try {
+                Platform.startup(() -> latch.countDown());
+            } catch (IllegalStateException alreadyInitialized) {
+                // Another test class (e.g. Member3UiComponentsTest) already
+                // started the toolkit in this fork — that is a success state.
+                latch.countDown();
+            }
+        });
+        fx.setDaemon(true);
+        fx.start();
         assertThat(latch.await(15, TimeUnit.SECONDS)).isTrue();
     }
 
-    @AfterAll
-    static void shutdownFx() {
-        // Keep JavaFX Platform running for other test classes in the same JVM
-    }
+    // No Platform.exit(): the JavaFX toolkit is JVM-global and may be shared
+    // with other test classes (e.g. Member3UiComponentsTest). Exiting it here
+    // would break them if this class runs first. The Surefire fork terminates
+    // the JVM after tests complete.gin/dev
 
     /** Runs {@code action} on the JavaFX thread; returns its result. */
     private static <T> T onFxThread(java.util.concurrent.Callable<T> action) throws Exception {
@@ -190,7 +308,7 @@ class PrivateChatViewRegistrarTest {
             Node badge = root.lookup("#securityBadgeLabel");
             assertThat(badge).isInstanceOf(javafx.scene.control.Label.class);
             assertThat(((javafx.scene.control.Label) badge).getText())
-                    .isEqualTo("Direct P2P • Encryption Pending");
+                    .isEqualTo("Security Pending • Identity Unverified");
         }
     }
 
@@ -285,12 +403,13 @@ class PrivateChatViewRegistrarTest {
             Supplier<Parent> factory = host.views.get(ShellSection.DIRECT_CHATS);
 
             AtomicReference<Object> ctrlRef = new AtomicReference<>();
+            AtomicReference<Parent> rootRef = new AtomicReference<>();
             onFxThread(() -> {
                 try {
                     javafx.fxml.FXMLLoader loader = new javafx.fxml.FXMLLoader(
                             getClass().getResource("/fxml/PrivateChatView.fxml"));
                     loader.setControllerFactory(ctx::getBean);
-                    loader.load();
+                    rootRef.set(loader.load());
                     ctrlRef.set(loader.getController());
                 } catch (java.io.IOException e) {
                     throw new IllegalStateException(e);
@@ -308,6 +427,10 @@ class PrivateChatViewRegistrarTest {
             endpointField.setAccessible(true);
             javafx.scene.control.Label endpointLabel =
                     (javafx.scene.control.Label) endpointField.get(controller);
+            java.util.concurrent.atomic.AtomicBoolean uiUpdatesOnFxThread =
+                    new java.util.concurrent.atomic.AtomicBoolean(true);
+            presenceLabel.textProperty().addListener((observable, oldText, newText) ->
+                    uiUpdatesOnFxThread.compareAndSet(true, Platform.isFxApplicationThread()));
 
             // No recipient yet — honest placeholder, never a fabricated endpoint.
             onFxThread(() -> { controller.setRecipient(null, null); return null; });
@@ -321,22 +444,309 @@ class PrivateChatViewRegistrarTest {
             onFxThread(() -> { controller.setRecipient("peer-1", "Alice"); return null; });
             assertThat(presenceLabel.getText()).contains("online");
             assertThat(presenceLabel.getText()).contains("not a verified connection");
-            assertThat(endpointLabel.getText()).isEqualTo("192.168.1.10:5001");
+            assertThat(endpointLabel.getText()).isEqualTo("Endpoint: 192.168.1.10:5001");
+            assertThat(presenceStub.listenerCount()).isEqualTo(1);
 
-            // Peer goes offline while view is open — stale endpoint cleared.
+            PrivateChatService service = mock(PrivateChatService.class);
+            java.lang.reflect.Method installListener =
+                    PrivateChatController.class.getDeclaredMethod(
+                            "installServiceListener", PrivateChatService.class);
+            installListener.setAccessible(true);
+            onFxThread(() -> {
+                installListener.invoke(controller, service);
+                return null;
+            });
+            ArgumentCaptor<PrivateChatService.StatusListener> listenerCaptor =
+                    ArgumentCaptor.forClass(PrivateChatService.StatusListener.class);
+            verify(service).setStatusListener(listenerCaptor.capture());
+            javax.net.ssl.SSLSocket socket = mock(javax.net.ssl.SSLSocket.class);
+            when(socket.getInetAddress()).thenReturn(
+                    java.net.InetAddress.getByName("203.0.113.8"));
+            when(socket.getPort()).thenReturn(5001);
+            onFxThread(() -> {
+                listenerCaptor.getValue().onConnectionOpened(socket);
+                return null;
+            });
+            assertThat(endpointLabel.getText()).isEqualTo("Endpoint: 192.168.1.10:5001");
+
+            // Listener notifications arrive from the discovery thread and update controls on FX.
             presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
                     "peer-1", "Alice", "192.168.1.10", 5000, 5001, 8080, false, 2L));
-            onFxThread(() -> { controller.refreshPresenceForTest(); return null; });
+            onFxThread(() -> null);
             assertThat(presenceLabel.getText()).isEqualTo("Presence: offline");
             assertThat(endpointLabel.getText()).isEqualTo("Endpoint: unavailable");
 
-            // Unknown peer — endpoint stays honest.
-            presenceStub.setStatus(null);
-            onFxThread(() -> { controller.refreshPresenceForTest(); return null; });
-            assertThat(presenceLabel.getText()).isEqualTo("Presence: unknown");
+            // An online flag cannot expose an invalid endpoint.
+            presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
+                    "peer-1", "Alice", "not-an-ip", 5000, 70000, 8080, true, 3L));
+            onFxThread(() -> null);
+            assertThat(presenceLabel.getText()).contains("online");
             assertThat(endpointLabel.getText()).isEqualTo("Endpoint: unavailable");
 
-            // Dispose removes the presence listener; service untouched.
+            // No current presence data and changing recipients both clear prior endpoint data.
+            presenceStub.setStatus(null);
+            onFxThread(() -> null);
+            assertThat(presenceLabel.getText()).isEqualTo("Presence: unavailable");
+            assertThat(endpointLabel.getText()).isEqualTo("Endpoint: unavailable");
+            presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
+                    "peer-1", "Alice", "192.168.1.10", 5000, 5001, 8080, true, 4L));
+            onFxThread(() -> null);
+            onFxThread(() -> { controller.setRecipient("peer-2", "Bob"); return null; });
+            assertThat(presenceLabel.getText()).isEqualTo("Presence: unavailable");
+            assertThat(endpointLabel.getText()).isEqualTo("Endpoint: unavailable");
+            assertThat(uiUpdatesOnFxThread).isTrue();
+
+            // Detaching the view removes its listener without stopping the shared service.
+            onFxThread(() -> {
+                javafx.scene.Scene scene = new javafx.scene.Scene(rootRef.get());
+                scene.setRoot(new javafx.scene.Group());
+                return null;
+            });
+            assertThat(presenceStub.listenerCount()).isZero();
+        }
+    }
+
+    @Test
+    @DisplayName("verified private-file callback saves a user-scoped SavedItem off the FX thread")
+    void receivedPrivateFile_savesToSavedArea() throws Exception {
+        AtomicReference<String> savedUserId = new AtomicReference<>();
+        AtomicReference<String> sourceItemId = new AtomicReference<>();
+        AtomicReference<Path> sourcePath = new AtomicReference<>();
+        AtomicReference<String> originalName = new AtomicReference<>();
+        AtomicReference<String> savedHash = new AtomicReference<>();
+        AtomicReference<String> sourceContext = new AtomicReference<>();
+        AtomicReference<String> senderName = new AtomicReference<>();
+        AtomicReference<Instant> originalTimestamp = new AtomicReference<>();
+        SavedItemService savedItemService = new SavedItemService(null, null) {
+            @Override
+            public SaveOutcome saveFile(String userId, String sourceId, Path filePath,
+                                        String fileName, String contentType, String sha256Hash,
+                                        String context, String sender, Instant timestamp) {
+                savedUserId.set(userId);
+                sourceItemId.set(sourceId);
+                sourcePath.set(filePath);
+                originalName.set(fileName);
+                savedHash.set(sha256Hash);
+                sourceContext.set(context);
+                senderName.set(sender);
+                originalTimestamp.set(timestamp);
+                return new SaveOutcome(null, false);
+            }
+        };
+        Path publishedPath = tempDir.resolve("received-private.txt");
+        Files.writeString(publishedPath, "verified payload");
+        String transferId = "local-transfer-id";
+        String sha256 = "a".repeat(64);
+        try (AnnotationConfigApplicationContext ctx = minimalContext(null, savedItemService)) {
+            PrivateChatController controller = loadPrivateChatController(ctx);
+            PrivateChatService service = mock(PrivateChatService.class);
+            setControllerService(controller, service);
+            java.lang.reflect.Method install = PrivateChatController.class
+                    .getDeclaredMethod("installServiceListener", PrivateChatService.class);
+            install.setAccessible(true);
+            install.invoke(controller, service);
+
+            ArgumentCaptor<PrivateChatService.StatusListener> listenerCaptor =
+                    ArgumentCaptor.forClass(PrivateChatService.StatusListener.class);
+            verify(service).setStatusListener(listenerCaptor.capture());
+            CountDownLatch statusUpdated = awaitLabelText(
+                    controllerLabel(controller, "connectionStatusLabel"), "saved to the Saved Area");
+
+            Thread worker = new Thread(() -> listenerCaptor.getValue()
+                    .onPrivateFileReceived(null, new PrivateChatService.ReceivedFileSummary(
+                            publishedPath, "received-private.txt", sha256, transferId)));
+            worker.start();
+            worker.join(5000);
+            assertThat(worker.isAlive()).isFalse();
+            assertThat(statusUpdated.await(5, TimeUnit.SECONDS)).isTrue();
+
+            assertThat(savedUserId.get()).isEqualTo("user-1");
+            assertThat(sourceItemId.get()).isEqualTo(transferId);
+            assertThat(sourcePath.get()).isEqualTo(publishedPath);
+            assertThat(originalName.get()).isEqualTo("received-private.txt");
+            assertThat(savedHash.get()).isEqualTo(sha256);
+            assertThat(sourceContext.get()).isEqualTo("Private Chat");
+            assertThat(senderName.get()).isEqualTo("Unverified peer");
+            assertThat(originalTimestamp.get()).isNotNull();
+            assertThat(controllerLabel(controller, "connectionStatusLabel").getText())
+                    .contains("Private file saved to the Saved Area");
+            controller.dispose();
+        }
+    }
+
+    @Test
+    @DisplayName("peer lookup uses the selected user ID off FX and only displays a current endpoint")
+    void peerLookup_successUsesGatewayOffFxThread() throws Exception {
+        AtomicReference<String> requestedUserId = new AtomicReference<>();
+        AtomicBoolean lookupRanOnFxThread = new AtomicBoolean(true);
+        CountDownLatch lookupCalled = new CountDownLatch(1);
+        PeerLookupGateway gateway = userId -> {
+            requestedUserId.set(userId);
+            lookupRanOnFxThread.set(Platform.isFxApplicationThread());
+            lookupCalled.countDown();
+            return CompletableFuture.completedFuture(new PeerEndpoint("10.20.30.40", 5001));
+        };
+
+        try (AnnotationConfigApplicationContext ctx = minimalContext(gateway)) {
+            PrivateChatController controller = loadPrivateChatController(ctx);
+            presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
+                    "recipient-42", "Alice", "10.20.30.40", 5000, 5001, 8080, true, 1L));
+            onFxThread(() -> { controller.setRecipient("recipient-42", "Alice"); return null; });
+
+            invokeConnect(controller);
+
+            assertThat(lookupCalled.await(5, TimeUnit.SECONDS)).isTrue();
+            CountDownLatch endpointStatus = awaitLabelText(
+                    controllerLabel(controller, "connectionStatusLabel"), "sends perform a fresh lookup");
+            assertThat(endpointStatus.await(5, TimeUnit.SECONDS)).isTrue();
+            onFxThread(() -> null);
+
+            assertThat(requestedUserId.get()).isEqualTo("recipient-42");
+            assertThat(lookupRanOnFxThread).isFalse();
+            assertThat(controllerLabel(controller, "peerEndpointLabel").getText())
+                    .isEqualTo("Endpoint: 10.20.30.40:5001");
+            javafx.scene.control.Button sendButton =
+                    (javafx.scene.control.Button) controllerField(
+                            controller, "privateChatRoot", Parent.class).lookup("#sendP2PButton");
+            assertThat(sendButton.isDisabled()).isTrue();
+            controller.dispose();
+        }
+    }
+
+    @Test
+    @DisplayName("peer lookup errors and malformed endpoints clear stale endpoint display")
+    void peerLookup_failuresClearEndpointAndReportState() throws Exception {
+        assertLookupFailure(
+                CompletableFuture.failedFuture(new IllegalStateException("Target peer not found in room")),
+                "Target peer not found in room");
+        assertLookupFailure(
+                CompletableFuture.failedFuture(new TimeoutException("lookup timed out")),
+                "timed out");
+        assertLookupFailure(
+                CompletableFuture.failedFuture(new ConnectException("Connection refused")),
+                "control server unavailable");
+        assertLookupFailure(
+                CompletableFuture.completedFuture(new PeerEndpoint("not-an-ip", 5001)),
+                "invalid endpoint");
+        assertLookupFailure(
+                CompletableFuture.completedFuture(new PeerEndpoint("192.168.1.10", 0)),
+                "invalid endpoint");
+    }
+
+    @Test
+    @DisplayName("a successful lookup is rejected when current presence says the recipient is offline")
+    void peerLookup_offlinePresencePreventsUsingStaleEndpoint() throws Exception {
+        PeerLookupGateway gateway = userId ->
+                CompletableFuture.completedFuture(new PeerEndpoint("192.168.1.10", 5001));
+        try (AnnotationConfigApplicationContext ctx = minimalContext(gateway)) {
+            PrivateChatController controller = loadPrivateChatController(ctx);
+            presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
+                    "peer-target", "Alice", "192.168.1.10", 5000, 5001, 8080, false, 1L));
+            onFxThread(() -> { controller.setRecipient("peer-target", "Alice"); return null; });
+            Label statusLabel = controllerLabel(controller, "connectionStatusLabel");
+            CountDownLatch statusUpdated = awaitLabelText(statusLabel, "Recipient is offline");
+
+            invokeConnect(controller);
+
+            assertThat(statusUpdated.await(5, TimeUnit.SECONDS)).isTrue();
+            onFxThread(() -> null);
+            assertThat(controllerLabel(controller, "peerEndpointLabel").getText())
+                    .isEqualTo("Endpoint: unavailable");
+            controller.dispose();
+        }
+    }
+
+    @Test
+    @DisplayName("a cached lookup endpoint is rejected when it does not match live presence")
+    void peerLookup_cachedEndpointCannotProveCurrentAvailability() throws Exception {
+        PeerLookupGateway gateway = userId ->
+                CompletableFuture.completedFuture(new PeerEndpoint("192.168.1.9", 5001));
+        try (AnnotationConfigApplicationContext ctx = minimalContext(gateway)) {
+            PrivateChatController controller = loadPrivateChatController(ctx);
+            presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
+                    "peer-target", "Alice", "192.168.1.10", 5000, 5001, 8080, true, 1L));
+            onFxThread(() -> { controller.setRecipient("peer-target", "Alice"); return null; });
+            Label statusLabel = controllerLabel(controller, "connectionStatusLabel");
+            CountDownLatch statusUpdated =
+                    awaitLabelText(statusLabel, "does not match current peer presence");
+
+            invokeConnect(controller);
+
+            assertThat(statusUpdated.await(5, TimeUnit.SECONDS)).isTrue();
+            onFxThread(() -> null);
+            assertThat(controllerLabel(controller, "peerEndpointLabel").getText())
+                    .isEqualTo("Endpoint: unavailable");
+            controller.dispose();
+        }
+    }
+
+    @Test
+    @DisplayName("a lookup result without current presence is not used to connect")
+    void peerLookup_requiresCurrentPresenceForAvailability() throws Exception {
+        PeerLookupGateway gateway = userId ->
+                CompletableFuture.completedFuture(new PeerEndpoint("192.168.1.10", 5001));
+        try (AnnotationConfigApplicationContext ctx = minimalContext(gateway)) {
+            PrivateChatController controller = loadPrivateChatController(ctx);
+            onFxThread(() -> { controller.setRecipient("peer-target", "Alice"); return null; });
+            Label statusLabel = controllerLabel(controller, "connectionStatusLabel");
+            CountDownLatch statusUpdated =
+                    awaitLabelText(statusLabel, "Current peer presence unavailable");
+
+            invokeConnect(controller);
+
+            assertThat(statusUpdated.await(5, TimeUnit.SECONDS)).isTrue();
+            onFxThread(() -> null);
+            assertThat(controllerLabel(controller, "peerEndpointLabel").getText())
+                    .isEqualTo("Endpoint: unavailable");
+            controller.dispose();
+        }
+    }
+
+    private void assertLookupFailure(CompletableFuture<PeerEndpoint> result, String expectedStatus)
+            throws Exception {
+        try (AnnotationConfigApplicationContext ctx = minimalContext(userId -> result)) {
+            PrivateChatController controller = loadPrivateChatController(ctx);
+            presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
+                    "peer-target", "Alice", "192.168.1.10", 5000, 5001, 8080, true, 1L));
+            onFxThread(() -> { controller.setRecipient("peer-target", "Alice"); return null; });
+            Label statusLabel = controllerLabel(controller, "connectionStatusLabel");
+            CountDownLatch statusUpdated = awaitLabelText(statusLabel, expectedStatus);
+
+            invokeConnect(controller);
+
+            assertThat(statusUpdated.await(5, TimeUnit.SECONDS)).isTrue();
+            onFxThread(() -> null);
+            assertThat(statusLabel.getText()).contains(expectedStatus);
+            assertThat(controllerLabel(controller, "peerEndpointLabel").getText())
+                    .isEqualTo("Endpoint: unavailable");
+            controller.dispose();
+        }
+    }
+
+    @Test
+    @DisplayName("a delayed lookup cannot overwrite a newly selected recipient")
+    void peerLookup_staleResponseIsDiscardedAfterRecipientChange() throws Exception {
+        CompletableFuture<PeerEndpoint> pendingLookup = new CompletableFuture<>();
+        CountDownLatch lookupCalled = new CountDownLatch(1);
+        PeerLookupGateway gateway = userId -> {
+            lookupCalled.countDown();
+            return pendingLookup;
+        };
+
+        try (AnnotationConfigApplicationContext ctx = minimalContext(gateway)) {
+            PrivateChatController controller = loadPrivateChatController(ctx);
+            onFxThread(() -> { controller.setRecipient("peer-old", "Old peer"); return null; });
+            invokeConnect(controller);
+            assertThat(lookupCalled.await(5, TimeUnit.SECONDS)).isTrue();
+
+            presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
+                    "peer-new", "New peer", "192.168.1.22", 5000, 5001, 8080, true, 2L));
+            onFxThread(() -> { controller.setRecipient("peer-new", "New peer"); return null; });
+            pendingLookup.complete(new PeerEndpoint("10.20.30.40", 5001));
+            onFxThread(() -> null);
+
+            assertThat(controllerLabel(controller, "peerEndpointLabel").getText())
+                    .isEqualTo("Endpoint: 192.168.1.22:5001");
             controller.dispose();
         }
     }
@@ -417,11 +827,11 @@ class PrivateChatViewRegistrarTest {
 
             try {
                 // Initial state.
-                assertThat(liveBadge.getText()).isEqualTo("Direct P2P • Encryption Pending");
+                assertThat(liveBadge.getText()).isEqualTo("Security Pending • Identity Unverified");
 
                 // TLS open -> badge reflects channel only.
                 onFxThread(() -> { c.setTlsStatus("open"); return null; });
-                assertThat(liveBadge.getText()).isEqualTo("Direct P2P • TLS Channel Open");
+                assertThat(liveBadge.getText()).isEqualTo("TLS Channel Open • Verifying Peer");
 
                 // Transfer/status text must NOT alter the badge.
                 onFxThread(() -> {
@@ -431,13 +841,13 @@ class PrivateChatViewRegistrarTest {
                     c.setConnectionStatusPublic("Protocol error");
                     return null;
                 });
-                assertThat(liveBadge.getText()).isEqualTo("Direct P2P • TLS Channel Open");
+                assertThat(liveBadge.getText()).isEqualTo("TLS Channel Open • Verifying Peer");
 
                 // Ambiguous "not open" must not produce an open badge.
                 onFxThread(() -> { c.setTlsStatus("closed"); return null; });
                 assertThat(liveBadge.getText()).isEqualTo("Direct P2P • Disconnected");
                 onFxThread(() -> { c.setTlsStatus("not open"); return null; });
-                assertThat(liveBadge.getText()).isEqualTo("Direct P2P • Encryption Pending");
+                assertThat(liveBadge.getText()).isEqualTo("Security Pending • Identity Unverified");
 
                 // Send stays disabled throughout.
                 assertThat(sendButton.isDisabled()).isTrue();
@@ -477,7 +887,7 @@ class PrivateChatViewRegistrarTest {
                     c.onConnectAttemptFailed();
                     return null;
                 });
-                assertThat(liveBadge.getText()).isEqualTo("Direct P2P • TLS Channel Open");
+                assertThat(liveBadge.getText()).isEqualTo("TLS Channel Open • Verifying Peer");
 
                 // No channel open, attempt fails: badge honestly drops.
                 onFxThread(() -> {
@@ -494,8 +904,8 @@ class PrivateChatViewRegistrarTest {
     }
 
     @Test
-    @DisplayName("remove-selected-file button exists inside file card and fires safely")
-    void removeSelectedFileButton_presentAndSafe() throws Exception {
+    @DisplayName("file selection replaces, validates, and clears the displayed item")
+    void selectedFile_displayAndValidation() throws Exception {
         try (AnnotationConfigApplicationContext ctx = minimalContext()) {
             AtomicReference<javafx.scene.Parent> rootRef = new AtomicReference<>();
             AtomicReference<Object> ctrlRef = new AtomicReference<>();
@@ -514,17 +924,85 @@ class PrivateChatViewRegistrarTest {
             PrivateChatController c = (PrivateChatController) ctrlRef.get();
             Node card = rootRef.get().lookup("#selectedFileCard");
             Node removeBtn = rootRef.get().lookup("#removeSelectedFileButton");
+            Label fileName = (Label) rootRef.get().lookup("#selectedFileLabel");
+            Label fileStatus = (Label) rootRef.get().lookup("#selectedFileStatusLabel");
             assertThat(card).isNotNull();
             assertThat(removeBtn).isInstanceOf(javafx.scene.control.Button.class);
-            // Card starts hidden; firing remove on empty state is a safe no-op.
             assertThat(card.isVisible()).isFalse();
+
+            Path emptyFile = Files.createFile(tempDir.resolve("empty.txt"));
+            Path replacementFile = tempDir.resolve("replacement.txt");
+            Files.writeString(replacementFile, "demo");
+            Path tooLargeFile = tempDir.resolve("too-large.bin");
+            try (java.io.RandomAccessFile largeFile =
+                         new java.io.RandomAccessFile(tooLargeFile.toFile(), "rw")) {
+                largeFile.setLength(25L * 1024 * 1024 + 1);
+            }
+            Path directory = Files.createDirectory(tempDir.resolve("not-a-file"));
+
             onFxThread(() -> {
+                assertThat(c.selectFileForDisplay(emptyFile.toFile())).isNull();
+                assertThat(fileName.getText()).isEqualTo("empty.txt");
+                assertThat(fileStatus.getText()).contains("0 B", "Selected only");
+                assertThat(card.isVisible()).isTrue();
+
+                assertThat(c.selectFileForDisplay(replacementFile.toFile())).isNull();
+                assertThat(fileName.getText()).isEqualTo("replacement.txt");
+                assertThat(fileStatus.getText()).contains("4 B");
+
+                c.setRecipient("peer-2", "Bob");
+                assertThat(card.isVisible()).isFalse();
+                c.setRecipient("peer-1", "Alice");
+
+                assertThat(c.selectFileForDisplay(directory.toFile()))
+                        .contains("not a readable file");
+                assertThat(fileName.getText()).isEmpty();
+                assertThat(fileStatus.getText()).contains("not a readable file");
+                assertThat(card.isVisible()).isTrue();
+
+                assertThat(c.selectFileForDisplay(tooLargeFile.toFile()))
+                        .contains("exceeds the 25 MiB");
+                assertThat(fileName.getText()).isEmpty();
+                assertThat(fileStatus.getText()).contains("25 MiB");
+
                 ((javafx.scene.control.Button) removeBtn).fire();
+                assertThat(fileStatus.getText()).isEmpty();
                 return null;
             });
             assertThat(card.isVisible()).isFalse();
             c.dispose();
         }
+    }
+
+    @Test
+    @DisplayName("Member List Private DM button stages recipient and opens Direct Chats")
+    void memberListPrivateDmButton_stagesRecipientAndNavigatesToDirectChats() throws Exception {
+        ShellHost shellHost = mock(ShellHost.class);
+        PrivateChatRecipientSelection selection = new PrivateChatRecipientSelection();
+        JoinRequestsController controller = new JoinRequestsController(
+                mock(RoomService.class), null, null, selection, shellHost);
+        Room room = new Room(
+                "room-1", "Test Room", "ABC123", "host-id", "Host",
+                "127.0.0.1", 5000, 20, Instant.now());
+        RoomMember recipient = new RoomMember(
+                "member-1", "room-1", "peer-9", "Carol",
+                "127.0.0.1", 5001, Instant.now());
+
+        java.lang.reflect.Method buildMemberRow = JoinRequestsController.class.getDeclaredMethod(
+                "buildMemberRow", Room.class, RoomMember.class, String.class, boolean.class);
+        buildMemberRow.setAccessible(true);
+        VBox row = onFxThread(() -> (VBox) buildMemberRow.invoke(
+                controller, room, recipient, "local-user", false));
+        Button privateDmButton = (Button) ((HBox) row.getChildren().get(1)).getChildren().get(0);
+
+        onFxThread(() -> {
+            privateDmButton.fire();
+            return null;
+        });
+
+        assertThat(selection.consume())
+                .isEqualTo(new PrivateChatRecipientSelection.Selection("peer-9", "Carol"));
+        verify(shellHost).navigateTo(ShellSection.DIRECT_CHATS);
     }
 
     @Test

@@ -1,16 +1,29 @@
 package com.sharewithus.transfer;
 
 import com.sharewithus.config.AppProperties;
+import com.sharewithus.crypto.CryptoHelper;
 
 import javax.net.ssl.SSLSocket;
+import javax.crypto.spec.SecretKeySpec;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
+import java.security.SecureRandom;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -23,7 +36,8 @@ import java.util.concurrent.locks.ReentrantLock;
  *   <li>Outbound connections via {@link #connectToPeer(String, int)}: one TLS
  *       socket, one registered connection state, exactly one reader thread.</li>
  *   <li>Inbound frames delivered by the peer's {@code FrameHandler} (the peer's
- *       per-socket worker is the single reader for accepted sockets).</li>
+ *       per-socket worker is the single reader for accepted sockets); accepted
+ *       socket lifecycle is tracked separately.</li>
  *   <li>Per-socket write serialization via a {@link ReentrantLock}; reads are
  *       never guarded by it.</li>
  *   <li>Frame dispatch for {@code TRANSFER_INIT}, {@code DATA_CHUNK} and
@@ -59,21 +73,28 @@ import java.util.concurrent.locks.ReentrantLock;
  * including authentication tags). Payload decryption is not implemented, so
  * these counts must not be interpreted as plaintext sizes.</p>
  *
- * <p><b>Explicitly NOT implemented (pending team-leader confirmation):</b>
- * session-key generation/wrapping/exchange, payload encryption or decryption,
- * PEER_LOOKUP (Member 2), certificate trust policy, private text/file payload
- * semantics, and persistence. No raw key material is ever placed in
- * {@code encryptedSessionKey} by this class.</p>
+ * <p><b>Security boundary:</b> the application send methods verify the
+ * recipient's TLS certificate against a locally approved user-ID fingerprint
+ * before sending payloads. First use requires explicit user approval; a
+ * fingerprint change also requires approval. The locally random AES key is
+ * carried inside the TLS-protected connection. This trust-on-first-use model
+ * requires users to compare the displayed fingerprint through a separate
+ * trusted channel on first contact.</p>
+ *
+ * <p>The peer-to-user mapping is a locally confirmed certificate pin, not a
+ * centrally authenticated account mapping. The existing local TCP 5001 frame
+ * implementation remains unversioned; one active transfer is allowed per
+ * connection because frames do not carry a transfer ID.</p>
  */
 public class PrivateChatService {
 
-    /**
-     * Callbacks for connection and transfer events. All methods are optional;
-     * default implementations do nothing. Invoked on peer worker threads
-     * (inbound), outbound reader threads, or the caller of send methods —
-     * never while holding internal locks.
-     */
-    public interface Listener {
+    private static final int MAX_PRIVATE_TEXT_BYTES = 64 * 1024;
+    private static final int SESSION_KEY_BYTES = 32;
+    private static final long PEER_TRUST_APPROVAL_TIMEOUT_SECONDS = 120;
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+
+    /** Package-scoped raw protocol callbacks used by transport tests only. */
+    interface Listener {
         default void onConnectionOpened(SSLSocket socket) { }
         default void onConnectionClosed(SSLSocket socket) { }
         default void onTransferInit(SSLSocket socket, PrivateFrame frame) { }
@@ -88,9 +109,62 @@ public class PrivateChatService {
          * {@code totalBytes} counts encrypted payload bytes, not plaintext.
          */
         default void onTransferComplete(SSLSocket socket, PrivateFrame initFrame, long totalBytes) { }
+        /**
+         * Fired after an inbound FILE has been verified, published, and its
+         * SUCCESS ACK has been sent. The transfer id is local and is not a
+         * protocol field; it remains stable for retries using the same reassembler.
+         * Callers must establish peer authorization and the session key before
+         * invoking the receive/decryption APIs; this service does not do either.
+         */
+        default void onPrivateFileReceived(SSLSocket socket, PrivateFrame initFrame,
+                                           Path publishedPath, String transferId) { }
         /** Reason strings never contain payloads, keys, or other secrets. */
         default void onProtocolError(SSLSocket socket, String reason) { }
     }
+
+    /** Application-facing events expose status only, never raw private frames or ciphertext. */
+    public interface StatusListener {
+        default void onConnectionOpened(SSLSocket socket) { }
+        default void onConnectionClosed(SSLSocket socket) { }
+        default CompletableFuture<Boolean> requestPeerTrust(
+                String claimedUserId, String fingerprint, String previousFingerprint) {
+            return CompletableFuture.completedFuture(false);
+        }
+        default void onPeerIdentityVerified(
+                SSLSocket socket, String userId, String fingerprint) { }
+        default void onTransferInit(SSLSocket socket, TransferSummary summary) { }
+        default void onDataChunk(SSLSocket socket, int sequenceNumber) { }
+        default void onTransferAck(SSLSocket socket, PrivateFrame.AckStatus status) { }
+        default void onTransferComplete(SSLSocket socket,
+                                        PrivateFrame.TransferType type,
+                                        long encryptedBytes) { }
+        default void onTransferProgress(SSLSocket socket, TransferProgress progress) { }
+        default void onPrivateTextReceived(SSLSocket socket, String senderId, String text) { }
+        default void onPrivateFileReceived(SSLSocket socket, ReceivedFileSummary summary) { }
+        default void onProtocolError(SSLSocket socket, String reason) { }
+    }
+
+    public enum TransferDirection { INBOUND, OUTBOUND }
+
+    public record TransferProgress(TransferDirection direction,
+                                   PrivateFrame.TransferType type,
+                                   String fileName,
+                                   long transferredBytes,
+                                   long totalBytes) { }
+
+    public record TransferResult(PrivateFrame.AckStatus status,
+                                long transferredBytes,
+                                String message) {
+        public boolean acknowledged() {
+            return status == PrivateFrame.AckStatus.SUCCESS;
+        }
+    }
+
+    public record TransferSummary(PrivateFrame.TransferType type, long declaredSizeBytes,
+                                  String fileName) { }
+
+    public record ReceivedFileSummary(Path publishedPath, String fileName,
+                                     String sha256Hex, String transferId) { }
 
     /** Per-socket connection state. One active transfer at a time. */
     private static final class ConnectionState {
@@ -107,6 +181,13 @@ public class PrivateChatService {
         volatile PrivateFrame outboundInit;
         volatile int outboundNextSequence;
         volatile long sentCipherBytes;
+        volatile CompletableFuture<TransferResult> outboundCompletion;
+        volatile PrivateFrame.TransferType outboundType;
+        volatile String outboundFileName;
+        volatile long outboundTotalBytes;
+        volatile long outboundPlainBytes;
+        volatile InboundPayload inboundPayload;
+        final AtomicBoolean closeNotified = new AtomicBoolean();
 
         ConnectionState(SSLSocket socket, boolean outbound) {
             this.socket = socket;
@@ -118,23 +199,88 @@ public class PrivateChatService {
         }
     }
 
+    private static final class InboundPayload {
+        final PrivateFrame init;
+        final PrivateTransferSession session;
+        final PrivateFileTransfer.Reassembler reassembler;
+        final ByteArrayOutputStream text = new ByteArrayOutputStream();
+        long receivedBytes;
+
+        InboundPayload(PrivateFrame init,
+                       PrivateTransferSession session,
+                       PrivateFileTransfer.Reassembler reassembler) {
+            this.init = init;
+            this.session = session;
+            this.reassembler = reassembler;
+        }
+    }
+
     private final PrivateTlsPeer peer;
     private final AppProperties appProperties;
     private final long maxFileSizeBytes;
+    private final PeerTrustStore peerTrustStore;
+    private final PeerLookupGateway peerLookupGateway;
 
     private final Map<SSLSocket, ConnectionState> connections = new ConcurrentHashMap<>();
     private final Set<Thread> readerThreads = ConcurrentHashMap.newKeySet();
     private volatile boolean running = false;
     private volatile Listener listener;
+    private volatile StatusListener statusListener;
+    private volatile ExecutorService outboundExecutor;
+    private volatile String authenticatedUserId;
 
     public PrivateChatService(PrivateTlsPeer peer, AppProperties appProperties) {
-        this.peer = Objects.requireNonNull(peer, "PrivateTlsPeer must not be null");
-        this.appProperties = Objects.requireNonNull(appProperties, "AppProperties must not be null");
-        this.maxFileSizeBytes = appProperties.getFiles().getMaxSizeBytes();
+        this(peer, appProperties, PeerTrustStore.inMemory(), null);
     }
 
-    public synchronized void setListener(Listener listener) {
+    public PrivateChatService(PrivateTlsPeer peer,
+                              AppProperties appProperties,
+                              PeerTrustStore peerTrustStore) {
+        this(peer, appProperties, peerTrustStore, null);
+    }
+
+    public PrivateChatService(PrivateTlsPeer peer,
+                              AppProperties appProperties,
+                              PeerTrustStore peerTrustStore,
+                              PeerLookupGateway peerLookupGateway) {
+        this.peer = Objects.requireNonNull(peer, "PrivateTlsPeer must not be null");
+        this.appProperties = Objects.requireNonNull(appProperties, "AppProperties must not be null");
+        this.peerTrustStore = Objects.requireNonNull(peerTrustStore, "PeerTrustStore must not be null");
+        this.peerLookupGateway = peerLookupGateway;
+        this.maxFileSizeBytes = Math.min(
+                PrivateFileTransfer.MAX_FILE_SIZE_BYTES,
+                appProperties.getFiles().getMaxSizeBytes());
+    }
+
+    /** Configured idle timeout (ms) applied while a transfer is active; 0 disables. */
+    private int transferTimeoutMs() {
+        return (int) Math.max(0L, appProperties.getSecurity().getTransferTimeoutMs());
+    }
+
+    /** Bounds socket reads while a transfer is active so a stalled peer cannot block forever. */
+    private void armTransferTimeout(SSLSocket socket) {
+        try {
+            socket.setSoTimeout(transferTimeoutMs());
+        } catch (java.net.SocketException ignored) {
+            // Socket already closing; the transfer will fail via I/O error.
+        }
+    }
+
+    /** Restores unbounded reads once no transfer is active on the socket. */
+    private void disarmTransferTimeout(SSLSocket socket) {
+        try {
+            socket.setSoTimeout(0);
+        } catch (java.net.SocketException ignored) {
+            // Socket already closing.
+        }
+    }
+
+    synchronized void setListener(Listener listener) {
         this.listener = listener;
+    }
+
+    public synchronized void setStatusListener(StatusListener listener) {
+        this.statusListener = listener;
     }
 
     /**
@@ -143,9 +289,17 @@ public class PrivateChatService {
      * newer controller's listener. The service itself keeps running —
      * listener removal does not stop sockets or the TLS listener.
      */
-    public synchronized boolean removeListener(Listener listener) {
+    synchronized boolean removeListener(Listener listener) {
         if (this.listener == listener) {
             this.listener = null;
+            return true;
+        }
+        return false;
+    }
+
+    public synchronized boolean removeStatusListener(StatusListener listener) {
+        if (this.statusListener == listener) {
+            this.statusListener = null;
             return true;
         }
         return false;
@@ -160,16 +314,55 @@ public class PrivateChatService {
      * than silently discarded. If the peer fails to start, the stopped state
      * is restored.</p>
      */
-    public synchronized void start() throws IOException {
+    synchronized void start() throws IOException {
         if (running) {
             return;
         }
+        outboundExecutor = Executors.newCachedThreadPool(r -> {
+            Thread thread = new Thread(r, "PrivateChatService-Outbound");
+            thread.setDaemon(true);
+            return thread;
+        });
         peer.setFrameHandler(this::onPeerFrame);
+        peer.setConnectionListener(new PrivateTlsPeer.ConnectionListener() {
+            @Override
+            public void onConnectionOpened(SSLSocket socket) {
+                onInboundConnectionOpened(socket);
+            }
+
+            @Override
+            public void onConnectionClosed(SSLSocket socket) {
+                onInboundConnectionClosed(socket);
+            }
+        });
         running = true;
         try {
             peer.start();
         } catch (IOException | RuntimeException e) {
             running = false;
+            outboundExecutor.shutdownNow();
+            outboundExecutor = null;
+            throw e;
+        }
+    }
+
+    synchronized void startForAuthenticatedUser(String userId) throws IOException {
+        if (userId == null || userId.isBlank()) {
+            throw new IllegalArgumentException("Authenticated user ID is required");
+        }
+        String normalizedUserId = userId.trim();
+        if (running) {
+            if (!normalizedUserId.equals(authenticatedUserId)) {
+                throw new IllegalStateException(
+                        "PrivateChatService is already running for another authenticated user");
+            }
+            return;
+        }
+        authenticatedUserId = normalizedUserId;
+        try {
+            start();
+        } catch (IOException | RuntimeException e) {
+            authenticatedUserId = null;
             throw e;
         }
     }
@@ -181,6 +374,7 @@ public class PrivateChatService {
      */
     public synchronized void stop() {
         if (!running) {
+            authenticatedUserId = null;
             return;
         }
         running = false;
@@ -201,6 +395,12 @@ public class PrivateChatService {
         }
         readerThreads.clear();
         connections.clear();
+        ExecutorService executor = outboundExecutor;
+        outboundExecutor = null;
+        if (executor != null) {
+            executor.shutdownNow();
+        }
+        authenticatedUserId = null;
     }
 
     public boolean isRunning() {
@@ -238,7 +438,7 @@ public class PrivateChatService {
      *         {@link #sendFrame(SSLSocket, PrivateFrame)} so writes stay serialized
      *         and transfer state stays consistent.
      */
-    public SSLSocket connectToPeer(String host, int port) throws IOException {
+    SSLSocket connectToPeer(String host, int port) throws IOException {
         if (!running) {
             throw new IllegalStateException("PrivateChatService is not running");
         }
@@ -260,11 +460,229 @@ public class PrivateChatService {
             reader.start();
         }
 
-        Listener l = listener;
-        if (l != null) {
-            l.onConnectionOpened(socket);
-        }
+        notifyConnectionOpened(socket);
         return socket;
+    }
+
+    /** Resolves the recipient through Member 2 before opening the direct TLS connection. */
+    public CompletableFuture<TransferResult> sendPrivateText(
+            String senderId, String recipientUserId, String text) {
+        if (text == null || text.isBlank()) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("Message must not be blank"));
+        }
+        byte[] content = text.getBytes(StandardCharsets.UTF_8);
+        if (content.length > MAX_PRIVATE_TEXT_BYTES) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException(
+                    "Private text exceeds the 64 KiB limit"));
+        }
+        return submitPrivateTransferUsingLookup(senderId, recipientUserId,
+                PrivateFrame.TransferType.TEXT, null, content);
+    }
+
+    /** Resolves the recipient through Member 2 before opening the direct TLS connection. */
+    public CompletableFuture<TransferResult> sendPrivateFile(
+            String senderId, String recipientUserId, Path sourceFile) {
+        if (sourceFile == null) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("File must not be null"));
+        }
+        return submitPrivateTransferUsingLookup(senderId, recipientUserId,
+                PrivateFrame.TransferType.FILE, sourceFile, null);
+    }
+
+    /** Direct-endpoint overload retained for package-level transport tests. */
+    CompletableFuture<TransferResult> sendPrivateText(
+            String host, int port, String senderId, String recipientUserId, String text) {
+        if (text == null || text.isBlank()) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("Message must not be blank"));
+        }
+        byte[] content = text.getBytes(StandardCharsets.UTF_8);
+        if (content.length > MAX_PRIVATE_TEXT_BYTES) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException(
+                    "Private text exceeds the 64 KiB limit"));
+        }
+        return submitPrivateTransfer(host, port, senderId, recipientUserId,
+                PrivateFrame.TransferType.TEXT, null, content);
+    }
+
+    /** Direct-endpoint overload retained for package-level transport tests. */
+    CompletableFuture<TransferResult> sendPrivateFile(
+            String host, int port, String senderId, String recipientUserId, Path sourceFile) {
+        if (sourceFile == null) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("File must not be null"));
+        }
+        return submitPrivateTransfer(host, port, senderId, recipientUserId,
+                PrivateFrame.TransferType.FILE, sourceFile, null);
+    }
+
+    private CompletableFuture<TransferResult> submitPrivateTransferUsingLookup(
+            String senderId, String recipientUserId, PrivateFrame.TransferType type,
+            Path sourceFile, byte[] textBytes) {
+        if (!running) {
+            return CompletableFuture.failedFuture(
+                    new IllegalStateException("PrivateChatService is not running"));
+        }
+        if (senderId == null || senderId.isBlank()
+                || senderId.getBytes(StandardCharsets.UTF_8).length > PrivateFrameCodec.MAX_SENDER_ID_BYTES) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("Invalid sender ID"));
+        }
+        if (!senderId.trim().equals(authenticatedUserId)) {
+            return CompletableFuture.failedFuture(new SecurityException(
+                    "Sender ID does not match the authenticated local session"));
+        }
+        if (recipientUserId == null || recipientUserId.isBlank()
+                || recipientUserId.getBytes(StandardCharsets.UTF_8).length
+                        > PrivateFrameCodec.MAX_SENDER_ID_BYTES) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("Invalid recipient user ID"));
+        }
+        if (peerLookupGateway == null) {
+            return CompletableFuture.failedFuture(
+                    new IllegalStateException("Peer lookup service is unavailable"));
+        }
+
+        ExecutorService executor = outboundExecutor;
+        if (executor == null || executor.isShutdown()) {
+            return CompletableFuture.failedFuture(
+                    new IllegalStateException("PrivateChatService outbound worker is unavailable"));
+        }
+
+        CompletableFuture<TransferResult> completion = new CompletableFuture<>();
+        try {
+            executor.execute(() -> {
+                try {
+                    CompletableFuture<PeerEndpoint> lookup =
+                            peerLookupGateway.lookup(recipientUserId.trim());
+                    if (lookup == null) {
+                        throw new IllegalStateException("Peer lookup returned no result");
+                    }
+                    PeerEndpoint endpoint = lookup.get(5, TimeUnit.SECONDS);
+                    if (endpoint == null || !endpoint.isPlausible()) {
+                        throw new IllegalStateException("Peer lookup returned an invalid endpoint");
+                    }
+                    runPrivateTransfer(endpoint.host().trim(), endpoint.tlsPort(),
+                            senderId.trim(), recipientUserId.trim(), type,
+                            sourceFile, textBytes, completion);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    completion.completeExceptionally(new IOException("Peer lookup interrupted", e));
+                } catch (ExecutionException e) {
+                    completion.completeExceptionally(e.getCause() == null ? e : e.getCause());
+                } catch (TimeoutException e) {
+                    completion.completeExceptionally(new TimeoutException("Peer lookup timed out"));
+                } catch (RuntimeException e) {
+                    completion.completeExceptionally(e);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            completion.completeExceptionally(e);
+        }
+        return completion;
+    }
+
+    private CompletableFuture<TransferResult> submitPrivateTransfer(
+            String host, int port, String senderId, String recipientUserId,
+            PrivateFrame.TransferType type,
+            Path sourceFile, byte[] textBytes) {
+        if (!running) {
+            return CompletableFuture.failedFuture(
+                    new IllegalStateException("PrivateChatService is not running"));
+        }
+        if (host == null || host.isBlank() || port < 1 || port > 65535) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("Invalid peer endpoint"));
+        }
+        if (senderId == null || senderId.isBlank()
+                || senderId.getBytes(StandardCharsets.UTF_8).length > PrivateFrameCodec.MAX_SENDER_ID_BYTES) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("Invalid sender ID"));
+        }
+        if (!senderId.trim().equals(authenticatedUserId)) {
+            return CompletableFuture.failedFuture(new SecurityException(
+                    "Sender ID does not match the authenticated local session"));
+        }
+        if (recipientUserId == null || recipientUserId.isBlank()
+                || recipientUserId.getBytes(StandardCharsets.UTF_8).length
+                        > PrivateFrameCodec.MAX_SENDER_ID_BYTES) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("Invalid recipient user ID"));
+        }
+
+        CompletableFuture<TransferResult> completion = new CompletableFuture<>();
+        ExecutorService executor = outboundExecutor;
+        if (executor == null || executor.isShutdown()) {
+            return CompletableFuture.failedFuture(
+                    new IllegalStateException("PrivateChatService outbound worker is unavailable"));
+        }
+        try {
+            executor.execute(() -> runPrivateTransfer(
+                    host.trim(), port, senderId.trim(), recipientUserId.trim(),
+                    type, sourceFile, textBytes, completion));
+        } catch (RejectedExecutionException e) {
+            completion.completeExceptionally(e);
+        }
+        return completion;
+    }
+
+    private void runPrivateTransfer(
+            String host, int port, String senderId, String recipientUserId,
+            PrivateFrame.TransferType type,
+            Path sourceFile, byte[] textBytes, CompletableFuture<TransferResult> completion) {
+        SSLSocket socket = null;
+        ConnectionState state = null;
+        try {
+            PrivateFileTransfer.PreparedFile prepared = type == PrivateFrame.TransferType.FILE
+                    ? PrivateFileTransfer.preflightOutbound(sourceFile, maxFileSizeBytes)
+                    : null;
+            byte[] content = type == PrivateFrame.TransferType.TEXT
+                    ? textBytes.clone() : null;
+            long totalBytes = type == PrivateFrame.TransferType.FILE
+                    ? prepared.sizeBytes() : content.length;
+            String fileName = type == PrivateFrame.TransferType.FILE ? prepared.fileName() : null;
+            String sha256 = type == PrivateFrame.TransferType.FILE
+                    ? prepared.sha256Hex() : new CryptoHelper().computeSha256(content);
+
+            byte[] keyBytes = new byte[SESSION_KEY_BYTES];
+            SECURE_RANDOM.nextBytes(keyBytes);
+            PrivateTransferSession session = new PrivateTransferSession(
+                    new CryptoHelper(), new SecretKeySpec(keyBytes, "AES"));
+
+            socket = connectToPeer(host, port);
+            verifyPeerIdentity(socket, recipientUserId);
+            state = requireState(socket);
+            state.outboundCompletion = completion;
+            state.outboundType = type;
+            state.outboundFileName = fileName;
+            state.outboundTotalBytes = totalBytes;
+            state.outboundPlainBytes = 0;
+            SSLSocket managedSocket = socket;
+            ConnectionState managedState = state;
+            completion.whenComplete((result, error) -> cleanupConnection(managedState));
+
+            PrivateFrame init = PrivateFrame.init(type, senderId, fileName, totalBytes,
+                    sha256, keyBytes);
+            java.util.Arrays.fill(keyBytes, (byte) 0);
+            sendFrame(socket, init);
+            if (type == PrivateFrame.TransferType.TEXT) {
+                PrivateTransferSession.EncryptedPayload encrypted = session.encryptChunk(content);
+                sendFrame(socket, PrivateFrame.chunk(0, encrypted.iv(), encrypted.ciphertext()));
+                state.outboundPlainBytes = content.length;
+                notifyTransferProgress(socket, new TransferProgress(
+                        TransferDirection.OUTBOUND, type, null, content.length, totalBytes));
+            } else {
+                PrivateFileTransfer.verifyUnchanged(prepared);
+                PrivateFileTransfer.forEachChunk(prepared, PrivateFileTransfer.CHUNK_SIZE_BYTES,
+                        (chunk, sequence, length) -> {
+                            sendEncryptedChunk(managedSocket, session, sequence, chunk);
+                            managedState.outboundPlainBytes += length;
+                            notifyTransferProgress(managedSocket, new TransferProgress(
+                                    TransferDirection.OUTBOUND, type, fileName,
+                                    managedState.outboundPlainBytes, totalBytes));
+                        });
+            }
+        } catch (IOException | GeneralSecurityException | RuntimeException e) {
+            if (state != null) {
+                cleanupConnection(state);
+            } else if (socket != null) {
+                closeQuietly(socket);
+            }
+            completion.completeExceptionally(e);
+        }
     }
 
     /**
@@ -292,7 +710,7 @@ public class PrivateChatService {
      * reader threads never acquire {@code writeLock}, so no deadlock cycle
      * exists.</p>
      */
-    public void sendFrame(SSLSocket socket, PrivateFrame frame) throws IOException {
+    void sendFrame(SSLSocket socket, PrivateFrame frame) throws IOException {
         ConnectionState state = requireState(socket);
         Objects.requireNonNull(frame, "PrivateFrame must not be null");
 
@@ -344,7 +762,7 @@ public class PrivateChatService {
      * byte count is reported via {@link Listener#onTransferComplete} exactly
      * once, outside all locks.
      */
-    public void sendTransferAck(SSLSocket socket, PrivateFrame.AckStatus status, String message)
+    void sendTransferAck(SSLSocket socket, PrivateFrame.AckStatus status, String message)
             throws IOException {
         ConnectionState state = requireState(socket);
         sendAckFrame(state, PrivateFrame.ack(status, message));
@@ -361,21 +779,22 @@ public class PrivateChatService {
      * unresolved team decision, so callers must supply an already-established
      * {@link PrivateTransferSession}.</p>
      */
-    public void sendEncryptedChunk(SSLSocket socket, PrivateTransferSession session,
-                                   int sequenceNumber, byte[] plaintextChunk)
+    void sendEncryptedChunk(SSLSocket socket, PrivateTransferSession session,
+                            int sequenceNumber, byte[] plaintextChunk)
             throws IOException, GeneralSecurityException {
         Objects.requireNonNull(session, "PrivateTransferSession must not be null");
         PrivateTransferSession.EncryptedPayload encrypted = session.encryptChunk(plaintextChunk);
         sendFrame(socket, PrivateFrame.chunk(sequenceNumber, encrypted.iv(), encrypted.ciphertext()));
     }
 
-    /**
-     * Decrypts and authenticates an inbound {@code DATA_CHUNK} frame's payload
-     * using the caller-supplied session key. Returns plaintext only after the
-     * GCM tag verifies; tampered ciphertext or a wrong key throw
-     * {@link GeneralSecurityException} and no plaintext is exposed.
-     */
+    /** Public decryption is denied until a verified peer session exists. */
     public byte[] decryptChunk(PrivateFrame frame, PrivateTransferSession session)
+            throws GeneralSecurityException {
+        throw payloadTransferUnavailable();
+    }
+
+    /** Low-level primitive; not an authorized application receive path. */
+    byte[] decryptChunkUnverified(PrivateFrame frame, PrivateTransferSession session)
             throws GeneralSecurityException {
         Objects.requireNonNull(frame, "frame must not be null");
         Objects.requireNonNull(session, "PrivateTransferSession must not be null");
@@ -385,57 +804,93 @@ public class PrivateChatService {
         return session.decryptChunk(frame.getIv(), frame.getEncryptedPayload());
     }
 
-    /**
-     * Sends a whole file as an encrypted private transfer: the caller-built
-     * {@code TRANSFER_INIT} frame first (wire-format decisions stay with the
-     * caller), then every plaintext chunk from {@link PrivateFileTransfer}
-     * encrypted via {@link #sendEncryptedChunk}. Chunk sequence numbers are
-     * assigned in file order; the existing per-socket write serialization and
-     * outbound transfer-state rules apply unchanged.
-     */
+    /** Public file sending is denied until peer identity and key exchange exist. */
     public void sendEncryptedFile(SSLSocket socket, PrivateTransferSession session,
                                   PrivateFrame initFrame, Path file)
             throws IOException, GeneralSecurityException {
+        throw payloadTransferUnavailable();
+    }
+
+    /** Package-scoped transport primitive; preflights and rechecks source metadata. */
+    void sendEncryptedFileUnverified(SSLSocket socket, PrivateTransferSession session,
+                                     PrivateFrame initFrame, Path file)
+            throws IOException, GeneralSecurityException {
+        Objects.requireNonNull(session, "PrivateTransferSession must not be null");
         Objects.requireNonNull(initFrame, "initFrame must not be null");
         Objects.requireNonNull(file, "file must not be null");
         if (initFrame.getType() != PrivateFrame.Type.TRANSFER_INIT) {
             throw new IllegalArgumentException("initFrame must be TRANSFER_INIT");
         }
+        if (initFrame.getTransferType() != PrivateFrame.TransferType.FILE) {
+            throw new IllegalArgumentException("initFrame must describe a FILE transfer");
+        }
+        PrivateFileTransfer.PreparedFile prepared =
+                PrivateFileTransfer.preflightOutbound(file, maxFileSizeBytes);
+        if (!prepared.fileName().equals(initFrame.getFileName())
+                || prepared.sizeBytes() != initFrame.getFileSizeBytes()
+                || initFrame.getSha256Hex() == null
+                || !prepared.sha256Hex().equalsIgnoreCase(initFrame.getSha256Hex())) {
+            throw new IllegalArgumentException(
+                    "TRANSFER_INIT metadata does not match the measured source file");
+        }
+        PrivateFileTransfer.verifyUnchanged(prepared);
         sendFrame(socket, initFrame);
-        PrivateFileTransfer.forEachChunk(file, PrivateFileTransfer.CHUNK_SIZE_BYTES,
-                (chunk, sequence, length) -> sendEncryptedChunk(socket, session, sequence, chunk));
+        try {
+            PrivateFileTransfer.forEachChunk(prepared, PrivateFileTransfer.CHUNK_SIZE_BYTES,
+                    (chunk, sequence, length) ->
+                            sendEncryptedChunk(socket, session, sequence, chunk));
+        } catch (IOException | GeneralSecurityException | RuntimeException e) {
+            ConnectionState state = connections.get(socket);
+            if (state != null) {
+                cleanupConnection(state);
+            }
+            throw e;
+        }
     }
 
-    /**
-     * Decrypts an inbound {@code DATA_CHUNK} and feeds the plaintext to the
-     * caller-managed {@link PrivateFileTransfer.Reassembler}, preserving the
-     * existing sequence/size/hash enforcement. The reassembler's lifecycle
-     * (created on TRANSFER_INIT, completed/aborted by the caller) is unchanged.
-     */
+    /** Public chunk acceptance is denied and cleans up any caller-owned temp file. */
     public void acceptEncryptedChunk(PrivateFrame frame, PrivateTransferSession session,
                                      PrivateFileTransfer.Reassembler reassembler)
             throws IOException, GeneralSecurityException {
+        if (reassembler != null) {
+            reassembler.abort();
+        }
+        throw payloadTransferUnavailable();
+    }
+
+    void acceptEncryptedChunkUnverified(PrivateFrame frame, PrivateTransferSession session,
+                                        PrivateFileTransfer.Reassembler reassembler)
+            throws IOException, GeneralSecurityException {
         Objects.requireNonNull(reassembler, "reassembler must not be null");
-        byte[] plaintext = decryptChunk(frame, session);
+        byte[] plaintext = decryptChunkUnverified(frame, session);
         reassembler.acceptChunk(frame.getSequenceNumber(), plaintext);
     }
 
-    /**
-     * Completes an inbound file transfer: verifies SHA-256 and publishes via
-     * {@link PrivateFileTransfer.Reassembler#complete()}, then sends the
-     * matching {@code TRANSFER_ACK} — {@code SUCCESS} only after verified
-     * publication; {@code FAILED_CHECKSUM} on digest mismatch;
-     * {@code FAILED_SECURITY} on other verification failures. On any failure
-     * the reassembler is aborted (temp file removed) and no success is
-     * reported. Returns the published path, or {@code null} on failure.
-     */
+    /** Public inbound completion is denied until peer authorization is implemented. */
     public Path completeInboundFile(SSLSocket socket,
                                     PrivateFileTransfer.Reassembler reassembler)
             throws IOException {
+        if (reassembler != null) {
+            reassembler.abort();
+        }
+        throw payloadTransferUnavailable();
+    }
+
+    Path completeInboundFileUnverified(SSLSocket socket,
+                                       PrivateFileTransfer.Reassembler reassembler)
+            throws IOException {
+        Objects.requireNonNull(reassembler, "Reassembler must not be null");
+        ConnectionState state = requireState(socket);
+        PrivateFrame initFrame = state.receivedInit;
+        if (initFrame == null) {
+            reassembler.abort();
+            throw new IllegalStateException("No active inbound transfer on this socket");
+        }
+
+        Path published;
         try {
-            Path published = reassembler.complete();
-            sendTransferAck(socket, PrivateFrame.AckStatus.SUCCESS, "SHA-256 verified");
-            return published;
+            validateInboundFileMetadata(initFrame, reassembler);
+            published = reassembler.complete();
         } catch (GeneralSecurityException e) {
             reassembler.abort();
             sendFailureAck(socket, isChecksumFailure(e)
@@ -446,6 +901,27 @@ public class PrivateChatService {
             reassembler.abort();
             sendFailureAckQuietly(socket);
             throw e;
+        }
+
+        sendAckFrame(state, PrivateFrame.ack(
+                PrivateFrame.AckStatus.SUCCESS, "SHA-256 verified"), initFrame);
+        notifyPrivateFileReceived(socket, initFrame, published, reassembler.transferId());
+        return published;
+    }
+
+    private static void validateInboundFileMetadata(
+            PrivateFrame initFrame,
+            PrivateFileTransfer.Reassembler reassembler) throws GeneralSecurityException {
+        String safeInitName = PrivateFileTransfer.sanitizeFileName(initFrame.getFileName());
+        if (initFrame.getType() != PrivateFrame.Type.TRANSFER_INIT
+                || initFrame.getTransferType() != PrivateFrame.TransferType.FILE
+                || safeInitName == null
+                || !safeInitName.equals(reassembler.fileName())
+                || initFrame.getFileSizeBytes() != reassembler.declaredSize()
+                || initFrame.getSha256Hex() == null
+                || !initFrame.getSha256Hex().equalsIgnoreCase(reassembler.expectedSha256())) {
+            throw new GeneralSecurityException(
+                    "Reassembler metadata does not match the active TRANSFER_INIT");
         }
     }
 
@@ -466,36 +942,40 @@ public class PrivateChatService {
         }
     }
 
-    /**
-     * Sends one encrypted private text message: a {@code TRANSFER_INIT} frame
-     * of type {@code TEXT} followed by a single encrypted {@code DATA_CHUNK}
-     * carrying the AES-GCM ciphertext of the UTF-8 text. Uses the existing
-     * frame model — no new wire fields. {@code encryptedSessionKey} is the
-     * caller-supplied value required by the frame format (its semantics are
-     * an unresolved team decision).
-     */
+    /** Public text sending is denied until peer identity and key exchange exist. */
     public void sendEncryptedText(SSLSocket socket, PrivateTransferSession session,
                                   String senderId, String text, byte[] encryptedSessionKey)
             throws IOException, GeneralSecurityException {
+        throw payloadTransferUnavailable();
+    }
+
+    void sendEncryptedTextUnverified(SSLSocket socket, PrivateTransferSession session,
+                                     String senderId, String text, byte[] encryptedSessionKey)
+            throws IOException, GeneralSecurityException {
+        Objects.requireNonNull(session, "PrivateTransferSession must not be null");
+        Objects.requireNonNull(senderId, "senderId must not be null");
+        Objects.requireNonNull(encryptedSessionKey, "encryptedSessionKey must not be null");
+        if (senderId.isBlank()) {
+            throw new IllegalArgumentException("senderId must not be blank");
+        }
         Objects.requireNonNull(text, "text must not be null");
         byte[] plaintext = text.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        // sha256Hex is meaningless for TEXT but the codec requires a valid
-        // 64-char hex field; all-zero placeholder matches test convention.
+        String sha256 = new com.sharewithus.crypto.CryptoHelper().computeSha256(plaintext);
         PrivateFrame init = PrivateFrame.init(PrivateFrame.TransferType.TEXT, senderId,
-                null, plaintext.length, "0".repeat(64), encryptedSessionKey);
+                null, plaintext.length, sha256, encryptedSessionKey);
         sendFrame(socket, init);
         sendEncryptedChunk(socket, session, 0, plaintext);
     }
 
-    /**
-     * Decrypts an inbound {@code DATA_CHUNK} belonging to a TEXT transfer
-     * and returns the plaintext string. GCM authentication is verified before
-     * plaintext is released; tampering or a wrong key throws
-     * {@link GeneralSecurityException}.
-     */
+    /** Public text decryption is denied until peer identity is verified. */
     public String decryptTextChunk(PrivateFrame frame, PrivateTransferSession session)
             throws GeneralSecurityException {
-        byte[] plaintext = decryptChunk(frame, session);
+        throw payloadTransferUnavailable();
+    }
+
+    String decryptTextChunkUnverified(PrivateFrame frame, PrivateTransferSession session)
+            throws GeneralSecurityException {
+        byte[] plaintext = decryptChunkUnverified(frame, session);
         return new String(plaintext, java.nio.charset.StandardCharsets.UTF_8);
     }
 
@@ -506,12 +986,20 @@ public class PrivateChatService {
      * state is preserved so the ACK can be retried.
      */
     private void sendAckFrame(ConnectionState state, PrivateFrame ackFrame) throws IOException {
+        sendAckFrame(state, ackFrame, null);
+    }
+
+    private void sendAckFrame(ConnectionState state, PrivateFrame ackFrame,
+                              PrivateFrame expectedInbound) throws IOException {
         PrivateFrame completed = null;
         long totalCipherBytes = 0;
 
         state.writeLock.lock();
         try {
             synchronized (state) {
+                if (expectedInbound != null && state.receivedInit != expectedInbound) {
+                    throw new IOException("Inbound transfer is no longer active");
+                }
                 peer.sendFrame(state.socket, ackFrame);
                 if (state.receivedInit != null) {
                     completed = state.receivedInit;
@@ -520,15 +1008,15 @@ public class PrivateChatService {
                     state.receivedInit = null;
                     state.inboundNextSequence = 0;
                     state.receivedCipherBytes = 0;
+                    disarmTransferTimeout(state.socket);
                 }
             }
         } finally {
             state.writeLock.unlock();
         }
 
-        Listener l = listener;
-        if (l != null && completed != null) {
-            l.onTransferComplete(state.socket, completed, totalCipherBytes);
+        if (completed != null) {
+            notifyTransferComplete(state.socket, completed, totalCipherBytes);
         }
     }
 
@@ -570,12 +1058,54 @@ public class PrivateChatService {
     }
 
     private void cleanupConnection(ConnectionState state) {
-        connections.remove(state.socket);
         readerThreads.remove(Thread.currentThread());
+        connections.remove(state.socket, state);
+        if (!state.closeNotified.compareAndSet(false, true)) {
+            closeQuietly(state.socket);
+            return;
+        }
+        CompletableFuture<TransferResult> pending;
+        InboundPayload inbound;
+        synchronized (state) {
+            pending = state.outboundCompletion;
+            inbound = state.inboundPayload;
+            state.outboundCompletion = null;
+            state.inboundPayload = null;
+            state.receivedInit = null;
+            state.inboundNextSequence = 0;
+            state.receivedCipherBytes = 0;
+            state.outboundInit = null;
+            state.outboundNextSequence = 0;
+            state.sentCipherBytes = 0;
+        }
+        if (inbound != null && inbound.reassembler != null) {
+            inbound.reassembler.abort();
+        }
+        disarmTransferTimeout(state.socket);
         closeQuietly(state.socket);
-        Listener l = listener;
-        if (l != null) {
-            l.onConnectionClosed(state.socket);
+        if (pending != null) {
+            pending.completeExceptionally(
+                    new IOException("TLS connection closed before transfer acknowledgement"));
+        }
+        notifyConnectionClosed(state.socket);
+    }
+
+    private void onInboundConnectionOpened(SSLSocket socket) {
+        if (!running) {
+            closeQuietly(socket);
+            return;
+        }
+        ConnectionState state = new ConnectionState(socket, false);
+        if (connections.putIfAbsent(socket, state) != null) {
+            return;
+        }
+        notifyConnectionOpened(socket);
+    }
+
+    private void onInboundConnectionClosed(SSLSocket socket) {
+        ConnectionState state = connections.get(socket);
+        if (state != null && !state.outbound) {
+            cleanupConnection(state);
         }
     }
 
@@ -592,9 +1122,6 @@ public class PrivateChatService {
     }
 
     private void handleTransferInit(ConnectionState state, PrivateFrame frame) {
-        // Validation under the state lock; the protocol error is raised only
-        // after the lock is released so listener callbacks and socket closing
-        // can never deadlock against send paths.
         String error = null;
         synchronized (state) {
             if (state.hasActiveTransfer()) {
@@ -603,6 +1130,25 @@ public class PrivateChatService {
                     && frame.getFileSizeBytes() > maxFileSizeBytes) {
                 error = "TRANSFER_INIT fileSizeBytes " + frame.getFileSizeBytes()
                         + " exceeds configured limit of " + maxFileSizeBytes + " bytes";
+            }
+        }
+        if (error != null) {
+            protocolError(state, error);
+            return;
+        }
+
+        boolean applicationSession = authenticatedUserId != null;
+        if (applicationSession) {
+            try {
+                verifyPeerIdentity(state.socket, frame.getSenderId());
+            } catch (IOException | RuntimeException e) {
+                rejectUnverifiedConnection(state, safeReason(e));
+                return;
+            }
+        }
+        synchronized (state) {
+            if (!running || state.hasActiveTransfer()) {
+                error = "Connection stopped or transfer state changed during peer verification";
             } else {
                 state.receivedInit = frame;
                 state.inboundNextSequence = 0;
@@ -613,10 +1159,71 @@ public class PrivateChatService {
             protocolError(state, error);
             return;
         }
-        Listener l = listener;
-        if (l != null) {
-            l.onTransferInit(state.socket, frame);
+        armTransferTimeout(state.socket);
+        notifyTransferInit(state.socket, frame);
+        if (applicationSession) {
+            startPrivateInbound(state, frame);
         }
+    }
+
+    private void verifyPeerIdentity(SSLSocket socket, String peerUserId) throws IOException {
+        final String fingerprint;
+        try {
+            java.security.cert.Certificate[] certificates = socket.getSession().getPeerCertificates();
+            if (certificates.length == 0
+                    || !(certificates[0] instanceof java.security.cert.X509Certificate certificate)) {
+                throw new GeneralSecurityException("Peer did not present an X.509 certificate");
+            }
+            fingerprint = PeerTrustStore.fingerprint(certificate);
+        } catch (GeneralSecurityException | javax.net.ssl.SSLPeerUnverifiedException e) {
+            throw new IOException("Could not verify the peer TLS certificate", e);
+        }
+
+        if (peerTrustStore.matches(peerUserId, fingerprint)) {
+            notifyPeerIdentityVerified(socket, peerUserId, fingerprint);
+            return;
+        }
+
+        StatusListener status = statusListener;
+        if (status == null) {
+            throw new SecurityException("Peer certificate is not pinned and no approval UI is available");
+        }
+        String previousFingerprint = peerTrustStore.findFingerprint(peerUserId).orElse(null);
+        CompletableFuture<Boolean> approval = status.requestPeerTrust(
+                peerUserId, fingerprint, previousFingerprint);
+        if (approval == null) {
+            throw new IOException("Peer identity approval could not be requested");
+        }
+        final boolean approved;
+        try {
+            approved = approval.get(PEER_TRUST_APPROVAL_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Peer identity approval was interrupted", e);
+        } catch (java.util.concurrent.ExecutionException
+                 | java.util.concurrent.TimeoutException e) {
+            throw new IOException("Peer identity approval did not complete", e);
+        }
+        if (!approved) {
+            throw new SecurityException("Peer certificate was not approved for user " + peerUserId);
+        }
+
+        peerTrustStore.trust(peerUserId, fingerprint);
+        if (!peerTrustStore.matches(peerUserId, fingerprint)) {
+            throw new IOException("Approved peer certificate could not be pinned");
+        }
+        notifyPeerIdentityVerified(socket, peerUserId, fingerprint);
+    }
+
+    private void rejectUnverifiedConnection(ConnectionState state, String reason) {
+        try {
+            sendAckFrame(state, PrivateFrame.ack(
+                    PrivateFrame.AckStatus.FAILED_SECURITY, "Peer identity verification failed"));
+        } catch (IOException e) {
+            reason = reason + "; rejection acknowledgement could not be sent";
+        }
+        notifyProtocolError(state.socket, reason);
+        cleanupConnection(state);
     }
 
     private void handleDataChunk(ConnectionState state, PrivateFrame frame) {
@@ -636,15 +1243,182 @@ public class PrivateChatService {
             protocolError(state, error);
             return;
         }
-        Listener l = listener;
-        if (l != null) {
-            l.onDataChunk(state.socket, frame);
+        notifyDataChunk(state.socket, frame);
+        if (authenticatedUserId != null) {
+            processPrivateChunk(state, frame);
         }
+    }
+
+    private void startPrivateInbound(ConnectionState state, PrivateFrame init) {
+        byte[] keyBytes = init.getEncryptedSessionKey();
+        if (keyBytes == null || keyBytes.length != SESSION_KEY_BYTES
+                    || init.getSha256Hex() == null
+                || !init.getSha256Hex().matches("(?i)[0-9a-f]{64}")) {
+            rejectPrivateInbound(state, PrivateFrame.AckStatus.FAILED_SECURITY,
+                    "Invalid private transfer initialization");
+            return;
+        }
+
+        PrivateFileTransfer.Reassembler reassembler = null;
+        try {
+            if (init.getTransferType() == PrivateFrame.TransferType.TEXT
+                    && (init.getFileSizeBytes() <= 0
+                    || init.getFileSizeBytes() > MAX_PRIVATE_TEXT_BYTES)) {
+                throw new GeneralSecurityException("Private text size is outside the allowed range");
+            }
+            if (init.getTransferType() == PrivateFrame.TransferType.FILE) {
+                String safeName = PrivateFileTransfer.sanitizeFileName(init.getFileName());
+                if (safeName == null) {
+                    throw new GeneralSecurityException("Unsafe private filename");
+                }
+                Path inbox = Path.of(appProperties.getStorage().getDir())
+                        .toAbsolutePath().normalize().resolve("private-inbox");
+                reassembler = PrivateFileTransfer.Reassembler.beginWithUniqueTargetName(
+                        inbox, safeName, uniqueInboundName(inbox, safeName),
+                        init.getFileSizeBytes(), init.getSha256Hex(), maxFileSizeBytes);
+            }
+            PrivateTransferSession session = new PrivateTransferSession(
+                    new CryptoHelper(), new SecretKeySpec(keyBytes, "AES"));
+            InboundPayload inbound = new InboundPayload(init, session, reassembler);
+            state.inboundPayload = inbound;
+
+            if (init.getTransferType() == PrivateFrame.TransferType.FILE
+                    && init.getFileSizeBytes() == 0) {
+                finishPrivateFile(state, inbound);
+            }
+        } catch (IOException | GeneralSecurityException | RuntimeException e) {
+            if (reassembler != null) {
+                reassembler.abort();
+            }
+            rejectPrivateInbound(state, PrivateFrame.AckStatus.FAILED_SECURITY, safeReason(e));
+        } finally {
+            java.util.Arrays.fill(keyBytes, (byte) 0);
+        }
+    }
+
+    private static String uniqueInboundName(Path directory, String fileName) {
+        if (!Files.exists(directory.resolve(fileName))) {
+            return fileName;
+        }
+        int dot = fileName.lastIndexOf('.');
+        String stem = dot > 0 ? fileName.substring(0, dot) : fileName;
+        String extension = dot > 0 ? fileName.substring(dot) : "";
+        int suffix = 1;
+        String candidate;
+        do {
+            candidate = stem + " (" + suffix++ + ")" + extension;
+        } while (Files.exists(directory.resolve(candidate)));
+        return candidate;
+    }
+
+    private void processPrivateChunk(ConnectionState state, PrivateFrame frame) {
+        InboundPayload inbound = state.inboundPayload;
+        if (inbound == null) {
+            rejectPrivateInbound(state, PrivateFrame.AckStatus.FAILED_SECURITY,
+                    "No authorized private transfer context");
+            return;
+        }
+        try {
+            byte[] plaintext = inbound.session.decryptChunk(
+                    frame.getIv(), frame.getEncryptedPayload());
+            if (inbound.receivedBytes + plaintext.length > inbound.init.getFileSizeBytes()) {
+                throw new GeneralSecurityException("Chunk exceeds declared payload size");
+            }
+            if (inbound.init.getTransferType() == PrivateFrame.TransferType.FILE) {
+                inbound.reassembler.acceptChunk(frame.getSequenceNumber(), plaintext);
+            } else {
+                inbound.text.write(plaintext);
+            }
+            inbound.receivedBytes += plaintext.length;
+            notifyTransferProgress(state.socket, new TransferProgress(
+                    TransferDirection.INBOUND, inbound.init.getTransferType(),
+                    inbound.init.getFileName(), inbound.receivedBytes,
+                    inbound.init.getFileSizeBytes()));
+
+            if (inbound.receivedBytes == inbound.init.getFileSizeBytes()) {
+                if (inbound.init.getTransferType() == PrivateFrame.TransferType.FILE) {
+                    finishPrivateFile(state, inbound);
+                } else {
+                    finishPrivateText(state, inbound);
+                }
+            }
+        } catch (IOException | GeneralSecurityException | RuntimeException e) {
+            rejectPrivateInbound(state,
+                    e.getMessage() != null && e.getMessage().toLowerCase(java.util.Locale.ROOT)
+                            .contains("sha-256")
+                            ? PrivateFrame.AckStatus.FAILED_CHECKSUM
+                            : PrivateFrame.AckStatus.FAILED_SECURITY,
+                    safeReason(e));
+        }
+    }
+
+    private void finishPrivateFile(ConnectionState state, InboundPayload inbound) {
+        try {
+            state.inboundPayload = null;
+            Path published = completeInboundFileUnverified(state.socket, inbound.reassembler);
+            if (published == null) {
+                notifyProtocolError(state.socket, "Private file SHA-256 verification failed");
+            } else {
+                notifyTransferProgress(state.socket, new TransferProgress(
+                        TransferDirection.INBOUND, PrivateFrame.TransferType.FILE,
+                        inbound.reassembler.fileName(), inbound.init.getFileSizeBytes(),
+                        inbound.init.getFileSizeBytes()));
+            }
+        } catch (IOException | RuntimeException e) {
+            inbound.reassembler.abort();
+            state.inboundPayload = null;
+            notifyProtocolError(state.socket, safeReason(e));
+        }
+    }
+
+    private void finishPrivateText(ConnectionState state, InboundPayload inbound)
+            throws IOException, GeneralSecurityException {
+        byte[] plaintext = inbound.text.toByteArray();
+        if (plaintext.length != inbound.init.getFileSizeBytes()
+                || !new CryptoHelper().computeSha256(plaintext)
+                        .equalsIgnoreCase(inbound.init.getSha256Hex())) {
+            state.inboundPayload = null;
+            sendTransferAck(state.socket, PrivateFrame.AckStatus.FAILED_CHECKSUM,
+                    "Private text SHA-256 verification failed");
+            notifyProtocolError(state.socket, "Private text SHA-256 verification failed");
+            return;
+        }
+        String text = StandardCharsets.UTF_8.newDecoder()
+                .decode(java.nio.ByteBuffer.wrap(plaintext)).toString();
+        state.inboundPayload = null;
+        sendTransferAck(state.socket, PrivateFrame.AckStatus.SUCCESS, "Text verified");
+        notifyPrivateTextReceived(state.socket, inbound.init.getSenderId(), text);
+    }
+
+    private void rejectPrivateInbound(ConnectionState state,
+                                      PrivateFrame.AckStatus status,
+                                      String reason) {
+        InboundPayload inbound = state.inboundPayload;
+        state.inboundPayload = null;
+        if (inbound != null && inbound.reassembler != null) {
+            inbound.reassembler.abort();
+        }
+        if (state.receivedInit != null) {
+            try {
+                sendTransferAck(state.socket, status, "Private transfer rejected");
+            } catch (IOException e) {
+                cleanupConnection(state);
+            }
+        }
+        notifyProtocolError(state.socket, reason);
+    }
+
+    private static String safeReason(Throwable error) {
+        String message = error.getMessage();
+        return message == null || message.isBlank()
+                ? error.getClass().getSimpleName() : message;
     }
 
     private void handleTransferAck(ConnectionState state, PrivateFrame frame) {
         PrivateFrame completed = null;
         long totalCipherBytes = 0;
+        long totalPlainBytes = 0;
+        CompletableFuture<TransferResult> completion = null;
         synchronized (state) {
             if (state.outboundInit != null) {
                 // Complete the outbound transfer exactly once: the field is
@@ -652,17 +1426,26 @@ public class PrivateChatService {
                 // retrigger completion.
                 completed = state.outboundInit;
                 totalCipherBytes = state.sentCipherBytes;
+                totalPlainBytes = state.outboundPlainBytes;
+                completion = state.outboundCompletion;
+                state.outboundCompletion = null;
                 state.outboundInit = null;
                 state.outboundNextSequence = 0;
                 state.sentCipherBytes = 0;
+                state.outboundType = null;
+                state.outboundFileName = null;
+                state.outboundTotalBytes = 0;
+                state.outboundPlainBytes = 0;
+                disarmTransferTimeout(state.socket);
             }
         }
-        Listener l = listener;
-        if (l != null) {
-            if (completed != null) {
-                l.onTransferComplete(state.socket, completed, totalCipherBytes);
-            }
-            l.onTransferAck(state.socket, frame);
+        if (completed != null) {
+            notifyTransferComplete(state.socket, completed, totalCipherBytes);
+        }
+        notifyTransferAck(state.socket, frame);
+        if (completion != null) {
+            completion.complete(new TransferResult(
+                    frame.getStatus(), totalPlainBytes, frame.getMessage()));
         }
     }
 
@@ -691,6 +1474,7 @@ public class PrivateChatService {
                 state.outboundInit = frame;
                 state.outboundNextSequence = 0;
                 state.sentCipherBytes = 0;
+                armTransferTimeout(state.socket);
 
                 try {
                     peer.sendFrame(state.socket, frame);
@@ -700,6 +1484,7 @@ public class PrivateChatService {
                         state.outboundInit = null;
                         state.outboundNextSequence = 0;
                         state.sentCipherBytes = 0;
+                        disarmTransferTimeout(state.socket);
                     }
                     throw e;
                 }
@@ -716,17 +1501,133 @@ public class PrivateChatService {
      * owns the socket.
      */
     private void protocolError(ConnectionState state, String reason) {
-        connections.remove(state.socket);
         try {
-            Listener l = listener;
-            if (l != null) {
-                l.onProtocolError(state.socket, reason);
-            }
+            notifyProtocolError(state.socket, reason);
         } finally {
-            // The socket must close even if the listener throws; the
-            // exception propagates to the caller's error handling.
-            closeQuietly(state.socket);
+            cleanupConnection(state);
         }
+    }
+
+    private void notifyConnectionOpened(SSLSocket socket) {
+        Listener internal = listener;
+        if (internal != null) {
+            internal.onConnectionOpened(socket);
+        }
+        StatusListener status = statusListener;
+        if (status != null) {
+            status.onConnectionOpened(socket);
+        }
+    }
+
+    private void notifyConnectionClosed(SSLSocket socket) {
+        Listener internal = listener;
+        if (internal != null) {
+            internal.onConnectionClosed(socket);
+        }
+        StatusListener status = statusListener;
+        if (status != null) {
+            status.onConnectionClosed(socket);
+        }
+    }
+
+    private void notifyPeerIdentityVerified(SSLSocket socket, String userId, String fingerprint) {
+        StatusListener status = statusListener;
+        if (status != null) {
+            status.onPeerIdentityVerified(socket, userId, fingerprint);
+        }
+    }
+
+    private void notifyTransferInit(SSLSocket socket, PrivateFrame frame) {
+        Listener internal = listener;
+        if (internal != null) {
+            internal.onTransferInit(socket, frame);
+        }
+        StatusListener status = statusListener;
+        if (status != null) {
+            status.onTransferInit(socket, new TransferSummary(
+                    frame.getTransferType(),
+                    frame.getFileSizeBytes(),
+                    PrivateFileTransfer.sanitizeFileName(frame.getFileName())));
+        }
+    }
+
+    private void notifyDataChunk(SSLSocket socket, PrivateFrame frame) {
+        Listener internal = listener;
+        if (internal != null) {
+            internal.onDataChunk(socket, frame);
+        }
+        StatusListener status = statusListener;
+        if (status != null) {
+            status.onDataChunk(socket, frame.getSequenceNumber());
+        }
+    }
+
+    private void notifyTransferAck(SSLSocket socket, PrivateFrame frame) {
+        Listener internal = listener;
+        if (internal != null) {
+            internal.onTransferAck(socket, frame);
+        }
+        StatusListener status = statusListener;
+        if (status != null) {
+            status.onTransferAck(socket, frame.getStatus());
+        }
+    }
+
+    private void notifyTransferComplete(SSLSocket socket, PrivateFrame initFrame, long byteCount) {
+        Listener internal = listener;
+        if (internal != null) {
+            internal.onTransferComplete(socket, initFrame, byteCount);
+        }
+        StatusListener status = statusListener;
+        if (status != null) {
+            status.onTransferComplete(socket, initFrame.getTransferType(), byteCount);
+        }
+    }
+
+    private void notifyTransferProgress(SSLSocket socket, TransferProgress progress) {
+        StatusListener status = statusListener;
+        if (status != null) {
+            status.onTransferProgress(socket, progress);
+        }
+    }
+
+    private void notifyPrivateTextReceived(SSLSocket socket, String senderId, String text) {
+        StatusListener status = statusListener;
+        if (status != null) {
+            status.onPrivateTextReceived(socket, senderId, text);
+        }
+    }
+
+    private void notifyPrivateFileReceived(SSLSocket socket, PrivateFrame initFrame,
+                                           Path published, String transferId) {
+        Listener internal = listener;
+        if (internal != null) {
+            internal.onPrivateFileReceived(socket, initFrame, published, transferId);
+        }
+        StatusListener status = statusListener;
+        if (status != null) {
+            status.onPrivateFileReceived(socket, new ReceivedFileSummary(
+                    published,
+                    PrivateFileTransfer.sanitizeFileName(initFrame.getFileName()),
+                    initFrame.getSha256Hex(),
+                    transferId));
+        }
+    }
+
+    private void notifyProtocolError(SSLSocket socket, String reason) {
+        Listener internal = listener;
+        if (internal != null) {
+            internal.onProtocolError(socket, reason);
+        }
+        StatusListener status = statusListener;
+        if (status != null) {
+            status.onProtocolError(socket, reason);
+        }
+    }
+
+    private static SecurityException payloadTransferUnavailable() {
+        return new SecurityException("Private payload operations are disabled until "
+                + "peer identity verification and session-key exchange are implemented");
     }
 
     private ConnectionState requireState(SSLSocket socket) {

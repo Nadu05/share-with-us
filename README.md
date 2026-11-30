@@ -1,6 +1,6 @@
 # Share With Us (`share-with-us`)
 
-A JavaFX desktop application for **local Wi-Fi / LAN** group chat and file sharing with **no central server**. Any user on the same network can start a chat room on their own device (becoming the room host), while other users automatically discover rooms on the LAN, request to join, and exchange group or private messages and files.
+A JavaFX desktop application for **local Wi-Fi / LAN** group chat and file sharing with **no central server**. Any user on the same network can start a chat room on their own device (becoming the room host), while other users automatically discover rooms on the LAN and request to join. Member 4's Private Chat supports direct TLS text and file transfers, with explicit user approval of peer certificate fingerprints.
 
 ## Core Architecture & Protocol Mapping
 
@@ -10,14 +10,15 @@ The networking layer is **hand-built in Java** (no framework manages sockets). S
 | --- | --- | --- |
 | **UDP 5002** | `DatagramSocket` | **Discovery & Online Status** — broadcasts room/peer beacons every 2000 ms; marks peers offline after 8000 ms of silence |
 | **TCP 5000** | Java NIO (`Selector`) | **Control, Group Chat & Fast File Transfer** — single non-blocking Selector thread + worker pool for DB/disk, length-prefixed framed messages |
-| **TCP 5001** | JSSE TLS + AES/GCM | **Private Encrypted Files & Direct Messages** — direct P2P connection to recipient's IP:5001 with SHA-256 verification (host cannot read private content) |
+| **TCP 5001** | JSSE mutual TLS + AES/GCM | **Private Chat** — direct text and file transfer with user-approved certificate pins, SHA-256 file verification, and local history |
 | **HTTP 8080** | Raw Java HTTP Server | **Download Links & Future Browser Gateway** — token-based file download links (`GET /download?token=...`) accessible from any browser on the LAN |
 
 ## Documentation Index
 
 - **[Finalized Design Document (v1.0)](docs/DESIGN_DOCUMENT.md)** — Complete requirements, finalized decisions, data model, security model, and build plan.
 - **[System Architecture & Diagrams](docs/ARCHITECTURE.md)** — LAN host-based topology, internal node architecture, and Mermaid sequence diagrams for all key flows.
-- **[Wire Protocols & Port Specification](docs/PROTOCOLS.md)** — Packet formats, NIO framing, TLS/AES-GCM handshake, HTTP endpoints, and port configurability.
+- **[Wire Protocols & Port Specification](docs/PROTOCOLS.md)** — Packet formats, NIO framing, current private-chat trust model, HTTP endpoints, and port configurability.
+- **[Member 4 Private Chat](docs/members/MEMBER_4_PRIVATE_TLS.md)** — Normal private-chat workflow, peer certificate approval, limitations, and two-instance localhost commands.
 - **[UI Design Guidelines](docs/ui/UI_DESIGN_GUIDELINES.md)** — JavaFX 21 design tokens, layout grid, component specs, validation states, and FXML ownership.
 - **[Screen Flow & Wireframes](docs/ui/SCREEN_FLOW_AND_WIREFRAMES.md)** — Navigation flow diagram and wireframe specifications for all 5 screens.
 
@@ -80,10 +81,21 @@ If the window opens showing **"Share With Us – Initial Setup Ready"**, your en
 > **IDE Note:** In IntelliJ IDEA, open `pom.xml` as a Maven project and run `ShareWithUsApplication.main()`.
 
 ### 4. Running Multiple Instances on One Machine (Local Testing)
-Because H2 runs in file mode and sockets bind to fixed default ports (`5000`, `5001`, `5002`, `8080`), override the ports and H2 database path when launching a second instance on the same computer:
-```bash
-mvn javafx:run -Djavafx.args="--app.ports.control=5010 --app.ports.tls=5011 --app.ports.discovery=5012 --app.ports.http=8081 --spring.datasource.url=jdbc:h2:file:./data/peer2"
+For a Member 4 two-client localhost test, run these commands in two PowerShell terminals from the repository. The second instance uses different ports, a separate H2 database, and separate storage, keystore, and peer-trust paths. Discovery is explicitly directed to the other instance's UDP port. First-contact fingerprint approval requires comparing the fingerprint with the other user over a separate trusted channel.
+
+**Terminal 1 (default ports):**
+
+```powershell
+mvn javafx:run "-Djavafx.args=--app.discovery.peer-ports=5012 --spring.datasource.url=jdbc:h2:file:./data/peer1/db --app.storage.dir=./data/peer1/files --app.saved.dir=./data/peer1/saved --app.security.keystore-path=./data/peer1/security/private-peer.p12 --app.security.peer-trust-path=./data/peer1/security/peer-trust.properties"
 ```
+
+**Terminal 2 (alternate ports):**
+
+```powershell
+mvn javafx:run "-Djavafx.args=--app.ports.control=5010 --app.ports.tls=5011 --app.ports.discovery=5012 --app.ports.http=8081 --app.discovery.peer-ports=5002 --spring.datasource.url=jdbc:h2:file:./data/peer2/db --app.storage.dir=./data/peer2/files --app.saved.dir=./data/peer2/saved --app.security.keystore-path=./data/peer2/security/private-peer.p12 --app.security.peer-trust-path=./data/peer2/security/peer-trust.properties"
+```
+
+Register/sign in to a local user in each instance, select the other online user, and send text or a file. Approve a first connection only after comparing the displayed certificate fingerprint through a separate trusted channel. See [Member 4 Private Chat](docs/members/MEMBER_4_PRIVATE_TLS.md) for the workflow and limitations.
 
 ### 5. LAN / Wi-Fi Firewall Rules (Testing Across Devices)
 When testing across multiple laptops on the same Wi-Fi network, allow inbound/outbound traffic on:
