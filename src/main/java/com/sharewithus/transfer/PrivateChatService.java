@@ -60,9 +60,11 @@ import java.util.concurrent.locks.ReentrantLock;
  * these counts must not be interpreted as plaintext sizes.</p>
  *
  * <p><b>Explicitly NOT implemented (pending team-leader confirmation):</b>
- * session-key generation/wrapping/exchange, payload encryption or decryption,
- * PEER_LOOKUP (Member 2), certificate trust policy, private text/file payload
- * semantics, and persistence. No raw key material is ever placed in
+ * session-key generation/wrapping/exchange, PEER_LOOKUP (Member 2), certificate
+ * trust policy, and automatic inbound reassembler/session lifecycle management.
+ * The controller handles Saved Area persistence only through
+ * {@link Listener#onPrivateFileReceived} after verified publication and a
+ * successful ACK. No raw key material is ever placed in
  * {@code encryptedSessionKey} by this class.</p>
  */
 public class PrivateChatService {
@@ -88,6 +90,13 @@ public class PrivateChatService {
          * {@code totalBytes} counts encrypted payload bytes, not plaintext.
          */
         default void onTransferComplete(SSLSocket socket, PrivateFrame initFrame, long totalBytes) { }
+        /**
+         * Fired after an inbound FILE has been verified, published, and its
+         * SUCCESS ACK has been sent. The transfer id is local and is not a
+         * protocol field; it remains stable for retries using the same reassembler.
+         */
+        default void onPrivateFileReceived(SSLSocket socket, PrivateFrame initFrame,
+                                           Path publishedPath, String transferId) { }
         /** Reason strings never contain payloads, keys, or other secrets. */
         default void onProtocolError(SSLSocket socket, String reason) { }
     }
@@ -455,10 +464,18 @@ public class PrivateChatService {
     public Path completeInboundFile(SSLSocket socket,
                                     PrivateFileTransfer.Reassembler reassembler)
             throws IOException {
+        Objects.requireNonNull(reassembler, "Reassembler must not be null");
+        ConnectionState state = requireState(socket);
+        PrivateFrame initFrame = state.receivedInit;
+        if (initFrame == null) {
+            reassembler.abort();
+            throw new IllegalStateException("No active inbound transfer on this socket");
+        }
+
+        Path published;
         try {
-            Path published = reassembler.complete();
-            sendTransferAck(socket, PrivateFrame.AckStatus.SUCCESS, "SHA-256 verified");
-            return published;
+            validateInboundFileMetadata(initFrame, reassembler);
+            published = reassembler.complete();
         } catch (GeneralSecurityException e) {
             reassembler.abort();
             sendFailureAck(socket, isChecksumFailure(e)
@@ -469,6 +486,30 @@ public class PrivateChatService {
             reassembler.abort();
             sendFailureAckQuietly(socket);
             throw e;
+        }
+
+        sendAckFrame(state, PrivateFrame.ack(
+                PrivateFrame.AckStatus.SUCCESS, "SHA-256 verified"), initFrame);
+        Listener l = listener;
+        if (l != null) {
+            l.onPrivateFileReceived(socket, initFrame, published, reassembler.transferId());
+        }
+        return published;
+    }
+
+    private static void validateInboundFileMetadata(
+            PrivateFrame initFrame,
+            PrivateFileTransfer.Reassembler reassembler) throws GeneralSecurityException {
+        String safeInitName = PrivateFileTransfer.sanitizeFileName(initFrame.getFileName());
+        if (initFrame.getType() != PrivateFrame.Type.TRANSFER_INIT
+                || initFrame.getTransferType() != PrivateFrame.TransferType.FILE
+                || safeInitName == null
+                || !safeInitName.equals(reassembler.fileName())
+                || initFrame.getFileSizeBytes() != reassembler.declaredSize()
+                || initFrame.getSha256Hex() == null
+                || !initFrame.getSha256Hex().equalsIgnoreCase(reassembler.expectedSha256())) {
+            throw new GeneralSecurityException(
+                    "Reassembler metadata does not match the active TRANSFER_INIT");
         }
     }
 
@@ -529,12 +570,20 @@ public class PrivateChatService {
      * state is preserved so the ACK can be retried.
      */
     private void sendAckFrame(ConnectionState state, PrivateFrame ackFrame) throws IOException {
+        sendAckFrame(state, ackFrame, null);
+    }
+
+    private void sendAckFrame(ConnectionState state, PrivateFrame ackFrame,
+                              PrivateFrame expectedInbound) throws IOException {
         PrivateFrame completed = null;
         long totalCipherBytes = 0;
 
         state.writeLock.lock();
         try {
             synchronized (state) {
+                if (expectedInbound != null && state.receivedInit != expectedInbound) {
+                    throw new IOException("Inbound transfer is no longer active");
+                }
                 peer.sendFrame(state.socket, ackFrame);
                 if (state.receivedInit != null) {
                     completed = state.receivedInit;

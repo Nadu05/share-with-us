@@ -4,6 +4,8 @@ import com.sharewithus.common.SessionProvider;
 import com.sharewithus.common.UserSession;
 import com.sharewithus.discovery.PresenceService;
 import com.sharewithus.discovery.model.PeerStatus;
+import com.sharewithus.saved.SaveOutcome;
+import com.sharewithus.saved.SavedItemService;
 import com.sharewithus.transfer.PeerEndpoint;
 import com.sharewithus.transfer.PeerLookupGateway;
 import com.sharewithus.transfer.PrivateChatService;
@@ -37,8 +39,10 @@ import java.io.File;
 import java.io.IOException;
 import java.net.Inet6Address;
 import java.net.InetAddress;
-import java.net.UnknownHostException;
 import java.net.URL;
+import java.net.UnknownHostException;
+import java.nio.file.Path;
+import java.time.Instant;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Arrays;
@@ -52,10 +56,11 @@ import java.util.concurrent.TimeoutException;
 /**
  * Controller for the Member 4 private chat view ({@code PrivateChatView.fxml}).
  *
- * Wires the UI to {@link PrivateChatService} (transport plumbing only). The
- * service bean is requested lazily via {@link ObjectProvider} so the PKCS12
- * keystore and TCP 5001 listener are only created when the user explicitly
- * starts the listener or initiates a manual connection test.
+ * Wires the UI to {@link PrivateChatService} and hands verified inbound files
+ * to the Saved Area. The service bean is requested lazily via
+ * {@link ObjectProvider} so the PKCS12 keystore and TCP 5001 listener are only
+ * created when the user explicitly starts the listener or initiates a manual
+ * connection test.
  *
  * <b>Security truthfulness:</b> the Send button is disabled — no
  * TRANSFER_INIT / DATA_CHUNK frames are sent and no session-key exchange
@@ -83,6 +88,7 @@ public class PrivateChatController implements Initializable {
     private final ObjectProvider<PresenceService> presenceProvider;
     private final ObjectProvider<PeerLookupGateway> lookupProvider;
     private final ObjectProvider<PrivateChatRecipientSelection> recipientSelectionProvider;
+    private final ObjectProvider<SavedItemService> savedItemServiceProvider;
     private volatile int lookupGeneration;
     private volatile PrivateChatService service;
     private volatile PrivateChatService.Listener installedListener;
@@ -101,12 +107,14 @@ public class PrivateChatController implements Initializable {
                                  ObjectProvider<SessionProvider> sessionProvider,
                                  ObjectProvider<PresenceService> presenceProvider,
                                  ObjectProvider<PeerLookupGateway> lookupProvider,
-                                 ObjectProvider<PrivateChatRecipientSelection> recipientSelectionProvider) {
+                                 ObjectProvider<PrivateChatRecipientSelection> recipientSelectionProvider,
+                                 ObjectProvider<SavedItemService> savedItemServiceProvider) {
         this.serviceProvider = serviceProvider;
         this.sessionProvider = sessionProvider;
         this.presenceProvider = presenceProvider;
         this.lookupProvider = lookupProvider;
         this.recipientSelectionProvider = recipientSelectionProvider;
+        this.savedItemServiceProvider = savedItemServiceProvider;
     }
 
     @FXML
@@ -730,7 +738,7 @@ public class PrivateChatController implements Initializable {
     }
 
     // ------------------------------------------------------------------
-    // Service listener — all callbacks marshalled to the FX thread
+    // Service listener — persistence stays off FX; UI updates are marshalled.
     // ------------------------------------------------------------------
 
     private synchronized PrivateChatService ensureService() throws IOException {
@@ -791,6 +799,11 @@ public class PrivateChatController implements Initializable {
                                 + " encrypted payload bytes observed (not plaintext)"));
             }
 
+            @Override public void onPrivateFileReceived(SSLSocket socket, PrivateFrame initFrame,
+                                                        Path publishedPath, String transferId) {
+                saveReceivedPrivateFile(initFrame, publishedPath, transferId);
+            }
+
             @Override public void onProtocolError(SSLSocket socket, String reason) {
                 runOnFxThread(() -> {
                     setConnectionStatus("Protocol error");
@@ -800,6 +813,56 @@ public class PrivateChatController implements Initializable {
         };
         svc.setListener(listener);
         installedListener = listener;
+    }
+
+    private void saveReceivedPrivateFile(PrivateFrame initFrame, Path publishedPath, String transferId) {
+        if (initFrame == null
+                || initFrame.getType() != PrivateFrame.Type.TRANSFER_INIT
+                || initFrame.getTransferType() != PrivateFrame.TransferType.FILE
+                || publishedPath == null
+                || publishedPath.getFileName() == null
+                || transferId == null
+                || transferId.isBlank()) {
+            runOnFxThread(() -> setConnectionStatus(
+                    "Private file was received, but its Saved Area metadata was invalid"));
+            return;
+        }
+
+        SavedItemService savedItemService = savedItemServiceProvider.getIfAvailable();
+        if (savedItemService == null) {
+            runOnFxThread(() -> setConnectionStatus(
+                    "Private file was received, but the Saved Area service is unavailable"));
+            return;
+        }
+
+        SessionProvider sessions = sessionProvider.getIfAvailable();
+        UserSession currentUser = sessions != null ? sessions.getCurrentUser().orElse(null) : null;
+        if (currentUser == null || currentUser.userId() == null || currentUser.userId().isBlank()) {
+            runOnFxThread(() -> setConnectionStatus(
+                    "Private file was received, but cannot be saved without an authenticated local user"));
+            return;
+        }
+
+        String fileName = publishedPath.getFileName().toString();
+        try {
+            SaveOutcome outcome = savedItemService.saveFile(
+                    currentUser.userId(),
+                    transferId,
+                    publishedPath,
+                    fileName,
+                    null,
+                    initFrame.getSha256Hex(),
+                    "Private Chat",
+                    "Unverified peer",
+                    Instant.now());
+            String status = outcome.alreadySaved()
+                    ? "Private file is already in the Saved Area: " + fileName
+                    : "Private file saved to the Saved Area: " + fileName;
+            runOnFxThread(() -> setConnectionStatus(status));
+        } catch (RuntimeException e) {
+            runOnFxThread(() -> setConnectionStatus(
+                    "Private file was received, but Saved Area persistence failed: " + safeMessage(e)));
+        }
     }
 
     /**

@@ -112,6 +112,7 @@ public final class PrivateFileTransfer {
         private final String fileName;
         private final long declaredSize;
         private final String expectedSha256;
+        private final String transferId = UUID.randomUUID().toString();
         private final Path tempFile;
         private final Path finalFile;
         private RandomAccessFile raf;
@@ -133,7 +134,7 @@ public final class PrivateFileTransfer {
 
         /**
          * Validates metadata and creates the temp file. Rejects unsafe names,
-         * non-positive sizes, sizes over the 25 MB limit, and malformed hashes.
+         * negative sizes, sizes over the 25 MB limit, and malformed hashes.
          */
         public static Reassembler begin(Path targetDir, String fileName,
                                         long declaredSize, String sha256Hex,
@@ -190,6 +191,28 @@ public final class PrivateFileTransfer {
 
         public synchronized int nextSequence() {
             return nextSequence;
+        }
+
+        /** Safe basename declared for this transfer. */
+        public String fileName() {
+            return fileName;
+        }
+
+        /** Declared file size in bytes. */
+        public long declaredSize() {
+            return declaredSize;
+        }
+
+        /** Expected SHA-256 digest in lowercase hexadecimal. */
+        public String expectedSha256() {
+            return expectedSha256;
+        }
+
+        /**
+         * Local idempotency key for Saved Area callbacks; it is not part of the wire protocol.
+         */
+        public String transferId() {
+            return transferId;
         }
 
         /**

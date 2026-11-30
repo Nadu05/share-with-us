@@ -17,6 +17,9 @@ import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
  * M5-07 acceptance: snapshot isolation, per-user dedup, metrics, export, and removal.
@@ -83,6 +86,47 @@ class SavedItemServiceTest {
                 "user-2", "dup-1", source, "a.bin", null, null, "ctx", "Bob", Instant.now());
         assertThat(otherUser.alreadySaved()).isFalse();
         assertThat(savedItemRepository.count()).isEqualTo(2);
+    }
+
+    @Test
+    void privateReceivedEmptyFileSnapshotStoresPrivateMetadata() throws IOException {
+        Path source = Files.createFile(tempDir.resolve("empty-private.bin"));
+        String emptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+        SaveOutcome outcome = savedItemService.saveFile(
+                "user-1", "private-transfer-1", source, "empty-private.bin",
+                null, emptySha256, "Private Chat", "Unverified peer", Instant.now());
+
+        assertThat(outcome.alreadySaved()).isFalse();
+        assertThat(outcome.item().getType()).isEqualTo(SavedItem.SavedItemType.FILE);
+        assertThat(outcome.item().getUserId()).isEqualTo("user-1");
+        assertThat(outcome.item().getSourceItemId()).isEqualTo("private-transfer-1");
+        assertThat(outcome.item().getSourceContext()).isEqualTo("Private Chat");
+        assertThat(outcome.item().getSenderName()).isEqualTo("Unverified peer");
+        assertThat(outcome.item().getSha256Hash()).isEqualTo(emptySha256);
+        assertThat(Files.size(Path.of(outcome.item().getSnapshotFilePath()))).isZero();
+    }
+
+    @Test
+    void persistenceFailureRemovesCopiedSnapshot() throws IOException {
+        Path source = tempDir.resolve("failed-save.bin");
+        Files.write(source, new byte[]{1, 2, 3});
+        SavedItemRepository failingRepository = mock(SavedItemRepository.class);
+        when(failingRepository.findByUserIdAndSourceItemId("user-1", "source-failure"))
+                .thenReturn(Optional.empty());
+        when(failingRepository.save(any(SavedItem.class)))
+                .thenThrow(new IllegalStateException("database unavailable"));
+        SavedItemService service = new SavedItemService(failingRepository, appProperties);
+
+        assertThatThrownBy(() -> service.saveFile(
+                "user-1", "source-failure", source, "failed-save.bin",
+                null, null, "Private Chat", "Unverified peer", Instant.now()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("database unavailable");
+
+        try (java.util.stream.Stream<Path> savedFiles = Files.list(Path.of(appProperties.getSaved().getDir()))) {
+            assertThat(savedFiles).isEmpty();
+        }
     }
 
     @Test

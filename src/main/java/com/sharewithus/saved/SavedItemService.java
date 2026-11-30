@@ -122,11 +122,19 @@ public class SavedItemService {
             ));
             return new SaveOutcome(saved, false);
         } catch (IOException ex) {
-            try {
-                Files.deleteIfExists(snapshotTarget);
-            } catch (IOException ignored) {
-            }
+            deleteSnapshotAfterFailure(snapshotTarget, ex);
             throw new IllegalStateException("Failed to snapshot file into Saved Area", ex);
+        } catch (RuntimeException ex) {
+            deleteSnapshotAfterFailure(snapshotTarget, ex);
+            throw ex;
+        }
+    }
+
+    private static void deleteSnapshotAfterFailure(Path snapshotTarget, Exception failure) {
+        try {
+            Files.deleteIfExists(snapshotTarget);
+        } catch (IOException cleanupFailure) {
+            failure.addSuppressed(cleanupFailure);
         }
     }
 

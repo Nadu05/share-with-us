@@ -5,7 +5,10 @@ import com.sharewithus.common.ShellSection;
 import com.sharewithus.config.AppProperties;
 import com.sharewithus.config.PrivateChatConfig;
 import com.sharewithus.crypto.TlsKeyStoreManager;
+import com.sharewithus.saved.SaveOutcome;
+import com.sharewithus.saved.SavedItemService;
 import com.sharewithus.transfer.PrivateChatService;
+import com.sharewithus.transfer.PrivateFrame;
 import com.sharewithus.transfer.PeerEndpoint;
 import com.sharewithus.transfer.PeerLookupGateway;
 import javafx.scene.control.Label;
@@ -17,12 +20,14 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.ArgumentCaptor;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.net.ConnectException;
+import java.time.Instant;
 import java.util.concurrent.CompletableFuture;
 import java.util.HashMap;
 import java.util.Map;
@@ -103,6 +108,12 @@ class PrivateChatViewRegistrarTest {
     }
 
     private AnnotationConfigApplicationContext minimalContext(PeerLookupGateway lookupGateway) {
+        return minimalContext(lookupGateway, null);
+    }
+
+    private AnnotationConfigApplicationContext minimalContext(
+            PeerLookupGateway lookupGateway,
+            SavedItemService savedItemService) {
         AppProperties props = new AppProperties();
         props.getSecurity().setKeystorePath(tempDir.resolve("registrar-test.p12").toString());
         props.getPorts().setTls(0);
@@ -132,6 +143,9 @@ class PrivateChatViewRegistrarTest {
         ctx.getBeanFactory().registerSingleton("privateChatRecipientSelection", recipientSelection);
         if (lookupGateway != null) {
             ctx.getBeanFactory().registerSingleton("peerLookupGateway", lookupGateway);
+        }
+        if (savedItemService != null) {
+            ctx.getBeanFactory().registerSingleton("savedItemService", savedItemService);
         }
         ctx.refresh();
         return ctx;
@@ -466,6 +480,77 @@ class PrivateChatViewRegistrarTest {
                 return null;
             });
             assertThat(presenceStub.listenerCount()).isZero();
+        }
+    }
+
+    @Test
+    @DisplayName("verified private-file callback saves a user-scoped SavedItem off the FX thread")
+    void receivedPrivateFile_savesToSavedArea() throws Exception {
+        AtomicReference<String> savedUserId = new AtomicReference<>();
+        AtomicReference<String> sourceItemId = new AtomicReference<>();
+        AtomicReference<Path> sourcePath = new AtomicReference<>();
+        AtomicReference<String> originalName = new AtomicReference<>();
+        AtomicReference<String> savedHash = new AtomicReference<>();
+        AtomicReference<String> sourceContext = new AtomicReference<>();
+        AtomicReference<String> senderName = new AtomicReference<>();
+        AtomicReference<Instant> originalTimestamp = new AtomicReference<>();
+        SavedItemService savedItemService = new SavedItemService(null, null) {
+            @Override
+            public SaveOutcome saveFile(String userId, String sourceId, Path filePath,
+                                        String fileName, String contentType, String sha256Hash,
+                                        String context, String sender, Instant timestamp) {
+                savedUserId.set(userId);
+                sourceItemId.set(sourceId);
+                sourcePath.set(filePath);
+                originalName.set(fileName);
+                savedHash.set(sha256Hash);
+                sourceContext.set(context);
+                senderName.set(sender);
+                originalTimestamp.set(timestamp);
+                return new SaveOutcome(null, false);
+            }
+        };
+        Path publishedPath = tempDir.resolve("received-private.txt");
+        Files.writeString(publishedPath, "verified payload");
+        String transferId = "local-transfer-id";
+        String sha256 = "a".repeat(64);
+        PrivateFrame initFrame = PrivateFrame.init(PrivateFrame.TransferType.FILE,
+                "peer-2", "received-private.txt", Files.size(publishedPath),
+                sha256, new byte[]{1});
+
+        try (AnnotationConfigApplicationContext ctx = minimalContext(null, savedItemService)) {
+            PrivateChatController controller = loadPrivateChatController(ctx);
+            PrivateChatService service = mock(PrivateChatService.class);
+            setControllerService(controller, service);
+            java.lang.reflect.Method install = PrivateChatController.class
+                    .getDeclaredMethod("installServiceListener", PrivateChatService.class);
+            install.setAccessible(true);
+            install.invoke(controller, service);
+
+            ArgumentCaptor<PrivateChatService.Listener> listenerCaptor =
+                    ArgumentCaptor.forClass(PrivateChatService.Listener.class);
+            verify(service).setListener(listenerCaptor.capture());
+            CountDownLatch statusUpdated = awaitLabelText(
+                    controllerLabel(controller, "connectionStatusLabel"), "saved to the Saved Area");
+
+            Thread worker = new Thread(() -> listenerCaptor.getValue()
+                    .onPrivateFileReceived(null, initFrame, publishedPath, transferId));
+            worker.start();
+            worker.join(5000);
+            assertThat(worker.isAlive()).isFalse();
+            assertThat(statusUpdated.await(5, TimeUnit.SECONDS)).isTrue();
+
+            assertThat(savedUserId.get()).isEqualTo("user-1");
+            assertThat(sourceItemId.get()).isEqualTo(transferId);
+            assertThat(sourcePath.get()).isEqualTo(publishedPath);
+            assertThat(originalName.get()).isEqualTo("received-private.txt");
+            assertThat(savedHash.get()).isEqualTo(sha256);
+            assertThat(sourceContext.get()).isEqualTo("Private Chat");
+            assertThat(senderName.get()).isEqualTo("Unverified peer");
+            assertThat(originalTimestamp.get()).isNotNull();
+            assertThat(controllerLabel(controller, "connectionStatusLabel").getText())
+                    .contains("Private file saved to the Saved Area");
+            controller.dispose();
         }
     }
 
