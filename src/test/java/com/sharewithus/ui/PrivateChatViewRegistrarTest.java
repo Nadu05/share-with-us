@@ -207,7 +207,7 @@ class PrivateChatViewRegistrarTest {
         return latch;
     }
 
-    @BeforeAll
+        @BeforeAll
     static void startupFx() throws Exception {
         CountDownLatch latch = new CountDownLatch(1);
         Thread fx = new Thread(() -> {
@@ -227,7 +227,7 @@ class PrivateChatViewRegistrarTest {
     // No Platform.exit(): the JavaFX toolkit is JVM-global and may be shared
     // with other test classes (e.g. Member3UiComponentsTest). Exiting it here
     // would break them if this class runs first. The Surefire fork terminates
-    // the JVM after tests complete.
+    // the JVM after tests complete.gin/dev
 
     /** Runs {@code action} on the JavaFX thread; returns its result. */
     private static <T> T onFxThread(java.util.concurrent.Callable<T> action) throws Exception {

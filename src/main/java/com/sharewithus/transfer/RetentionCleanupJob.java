@@ -55,6 +55,9 @@ public class RetentionCleanupJob {
     private final GroupFileService groupFileService;
     private final Clock clock;
 
+    @Autowired(required = false)
+    private com.sharewithus.control.GroupMessageRepository groupMessageRepository;
+
     private volatile Supplier<Collection<String>> hostedRoomsProvider;
     private volatile Predicate<String> migrationActiveChecker; // roomId -> true if migrating
 
@@ -83,6 +86,10 @@ public class RetentionCleanupJob {
         this.discoveryService = discoveryService;
         this.groupFileService = groupFileService;
         this.clock = clock != null ? clock : Clock.systemUTC();
+    }
+
+    public void setGroupMessageRepository(com.sharewithus.control.GroupMessageRepository groupMessageRepository) {
+        this.groupMessageRepository = groupMessageRepository;
     }
 
     public void setHostedRoomsProvider(Supplier<Collection<String>> provider) {
@@ -123,6 +130,7 @@ public class RetentionCleanupJob {
 
         int filesDeleted = 0;
         int filesSkipped = 0;
+        int messagesDeleted = 0;
         int roomsEvaluated = 0;
 
         for (String roomId : roomIds) {
@@ -164,13 +172,17 @@ public class RetentionCleanupJob {
                 log.debug("Deleted expired group file record: id={}, room={}, name='{}'",
                         record.getId(), cleanRoomId, record.getOriginalName());
             }
+
+            if (groupMessageRepository != null) {
+                messagesDeleted += groupMessageRepository.deleteByRoomIdAndSentAtBefore(cleanRoomId, cutoff);
+            }
         }
 
         long duration = System.currentTimeMillis() - startTime;
-        log.info("Retention cleanup completed in {}ms: {} rooms evaluated, {} files deleted, {} files skipped (cutoff={})",
-                duration, roomsEvaluated, filesDeleted, filesSkipped, cutoff);
+        log.info("Retention cleanup completed in {}ms: {} rooms evaluated, {} files deleted, {} files skipped, {} messages deleted (cutoff={})",
+                duration, roomsEvaluated, filesDeleted, filesSkipped, messagesDeleted, cutoff);
 
-        return new RetentionCleanupResult(roomsEvaluated, filesDeleted, filesSkipped, 0, cutoff, duration);
+        return new RetentionCleanupResult(roomsEvaluated, filesDeleted, filesSkipped, messagesDeleted, cutoff, duration);
     }
 
     private Collection<String> resolveHostedRoomIds() {
