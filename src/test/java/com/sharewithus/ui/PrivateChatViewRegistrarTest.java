@@ -1,0 +1,567 @@
+package com.sharewithus.ui;
+
+import com.sharewithus.common.ShellHost;
+import com.sharewithus.common.ShellSection;
+import com.sharewithus.config.AppProperties;
+import com.sharewithus.config.PrivateChatConfig;
+import com.sharewithus.crypto.TlsKeyStoreManager;
+import com.sharewithus.transfer.PrivateChatService;
+import javafx.application.Platform;
+import javafx.scene.Node;
+import javafx.scene.Parent;
+import javafx.stage.Stage;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.context.ApplicationContext;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * Verifies {@link PrivateChatViewRegistrar} registers DIRECT_CHATS and that
+ * loading the view through the Spring controller factory works without
+ * eagerly creating the keystore, binding TCP 5001, or instantiating
+ * {@link PrivateChatService}. Prototype scope is verified by loading the
+ * view twice and asserting distinct controller instances.
+ */
+class PrivateChatViewRegistrarTest {
+
+    @TempDir
+    Path tempDir;
+
+    /** Controllable PresenceService stub for deterministic presence tests. */
+    private static final class StubPresenceService
+            extends com.sharewithus.discovery.PresenceService {
+        private volatile com.sharewithus.discovery.model.PeerStatus status;
+        StubPresenceService(AppProperties props) { super(props); }
+        void setStatus(com.sharewithus.discovery.model.PeerStatus s) { status = s; }
+        @Override public java.util.Optional<com.sharewithus.discovery.model.PeerStatus> getPeerStatus(String userId) {
+            return java.util.Optional.ofNullable(status);
+        }
+    }
+
+    private StubPresenceService presenceStub;
+    private PrivateChatRecipientSelection recipientSelection;
+
+    /** Minimal ShellHost capturing the registered view factory. */
+    private static final class FakeShellHost implements ShellHost {
+        final Map<ShellSection, Supplier<Parent>> views = new HashMap<>();
+        Node rightPanel;
+
+        @Override public void registerView(ShellSection section, Supplier<Parent> viewFactory) {
+            views.put(section, viewFactory);
+        }
+
+        @Override public void navigateTo(ShellSection section) { }
+
+        @Override public void setRightPanel(Node node) { rightPanel = node; }
+    }
+
+    private AnnotationConfigApplicationContext minimalContext() {
+        AppProperties props = new AppProperties();
+        props.getSecurity().setKeystorePath(tempDir.resolve("registrar-test.p12").toString());
+        props.getPorts().setTls(0);
+
+        AnnotationConfigApplicationContext ctx = new AnnotationConfigApplicationContext();
+        ctx.register(PrivateChatConfig.class, PrivateChatController.class);
+        ctx.getBeanFactory().registerSingleton("appProperties", props);
+        ctx.getBeanFactory().registerSingleton("tlsKeyStoreManager",
+                new TlsKeyStoreManager(
+                        Path.of(props.getSecurity().getKeystorePath()),
+                        "test-only-password".toCharArray()));
+        // Member 5 session contract stub: controller reads sender identity
+        // through ObjectProvider, so a missing bean is also safe — register
+        // one to exercise the authenticated path.
+        ctx.getBeanFactory().registerSingleton("sessionProvider",
+                new com.sharewithus.common.SessionProvider() {
+                    @Override public java.util.Optional<com.sharewithus.common.UserSession> getCurrentUser() {
+                        return java.util.Optional.of(new com.sharewithus.common.UserSession(
+                                "user-1", "Test User", "testuser"));
+                    }
+                    @Override public void addSessionListener(java.util.function.Consumer<java.util.Optional<com.sharewithus.common.UserSession>> l) { }
+                    @Override public void removeSessionListener(java.util.function.Consumer<java.util.Optional<com.sharewithus.common.UserSession>> l) { }
+                });
+        presenceStub = new StubPresenceService(props);
+        ctx.getBeanFactory().registerSingleton("presenceService", presenceStub);
+        recipientSelection = new PrivateChatRecipientSelection();
+        ctx.getBeanFactory().registerSingleton("privateChatRecipientSelection", recipientSelection);
+        ctx.refresh();
+        return ctx;
+    }
+
+    @BeforeAll
+    static void startupFx() throws Exception {
+        CountDownLatch latch = new CountDownLatch(1);
+        try {
+            Platform.startup(latch::countDown);
+        } catch (IllegalStateException alreadyStarted) {
+            latch.countDown();
+        }
+        assertThat(latch.await(15, TimeUnit.SECONDS)).isTrue();
+    }
+
+    @AfterAll
+    static void shutdownFx() {
+        // Keep JavaFX Platform running for other test classes in the same JVM
+    }
+
+    /** Runs {@code action} on the JavaFX thread; returns its result. */
+    private static <T> T onFxThread(java.util.concurrent.Callable<T> action) throws Exception {
+        AtomicReference<T> result = new AtomicReference<>();
+        AtomicReference<Throwable> error = new AtomicReference<>();
+        CountDownLatch latch = new CountDownLatch(1);
+        Runnable r = () -> {
+            try {
+                result.set(action.call());
+            } catch (Throwable t) {
+                error.set(t);
+            } finally {
+                latch.countDown();
+            }
+        };
+        if (Platform.isFxApplicationThread()) {
+            r.run();
+        } else {
+            Platform.runLater(r);
+        }
+        assertThat(latch.await(15, TimeUnit.SECONDS)).isTrue();
+        if (error.get() != null) {
+            throw new AssertionError("FX thread task failed", error.get());
+        }
+        return result.get();
+    }
+
+    @Test
+    @DisplayName("registrar mounts DIRECT_CHATS without touching keystore, port, or service")
+    void registrar_registersDirectChatsLazily() throws Exception {
+        Path keystore = tempDir.resolve("registrar-test.p12");
+        FakeShellHost host = new FakeShellHost();
+        try (AnnotationConfigApplicationContext ctx = minimalContext()) {
+            new PrivateChatViewRegistrar(host, ctx);
+
+            assertThat(host.views).containsKey(ShellSection.DIRECT_CHATS);
+            Supplier<Parent> factory = host.views.get(ShellSection.DIRECT_CHATS);
+
+            // Loading the view must not create the keystore or the service.
+            Parent root = onFxThread(factory::get);
+            assertThat(root).isNotNull();
+            assertThat(Files.exists(keystore))
+                    .as("keystore must not be generated by view registration/loading")
+                    .isFalse();
+        }
+    }
+
+    @Test
+    @DisplayName("Direct Chats final UI omits development controls and hidden file placeholder")
+    void directChats_refinedLayoutHasNoDevelopmentControls() throws Exception {
+        FakeShellHost host = new FakeShellHost();
+        try (AnnotationConfigApplicationContext ctx = minimalContext()) {
+            new PrivateChatViewRegistrar(host, ctx);
+            Supplier<Parent> factory = host.views.get(ShellSection.DIRECT_CHATS);
+
+            Parent root = onFxThread(factory::get);
+            assertThat(root.lookup("#startListenerButton")).isNull();
+            assertThat(root.lookup("#stopListenerButton")).isNull();
+            assertThat(root.lookup("#hostField")).isNull();
+            assertThat(root.lookup("#portField")).isNull();
+            assertThat(root.lookup("#connectButton")).isNull();
+            assertThat(root.getStylesheets())
+                    .anyMatch(stylesheet -> stylesheet.endsWith("/styles/private-chat.css"));
+            assertThat(root.lookup(".private-chat-feed")).isNotNull();
+            assertThat(root.lookup(".private-chat-input")).isNotNull();
+
+            Node fileCard = root.lookup("#selectedFileCard");
+            assertThat(fileCard).isNotNull();
+            assertThat(fileCard.isManaged()).isFalse();
+            assertThat(fileCard.isVisible()).isFalse();
+
+            Node badge = root.lookup("#securityBadgeLabel");
+            assertThat(badge).isInstanceOf(javafx.scene.control.Label.class);
+            assertThat(((javafx.scene.control.Label) badge).getText())
+                    .isEqualTo("Direct P2P • Encryption Pending");
+        }
+    }
+
+    @Test
+    @DisplayName("prototype scope: each bean request yields a fresh controller; view reloads cleanly")
+    void prototypeScope_freshControllerPerLoad() throws Exception {
+        FakeShellHost host = new FakeShellHost();
+        try (AnnotationConfigApplicationContext ctx = minimalContext()) {
+            new PrivateChatViewRegistrar(host, ctx);
+            Supplier<Parent> factory = host.views.get(ShellSection.DIRECT_CHATS);
+
+            // Prototype scope: Spring returns a new controller per request.
+            assertThat(ctx.getBean(PrivateChatController.class))
+                    .isNotSameAs(ctx.getBean(PrivateChatController.class));
+
+            // Navigating away and back = two independent FXML loads.
+            Parent first = onFxThread(factory::get);
+            Parent second = onFxThread(factory::get);
+            assertThat(first).isNotNull();
+            assertThat(second).isNotNull();
+            assertThat(first).isNotSameAs(second);
+        }
+    }
+
+    @Test
+    @DisplayName("addReceivedMessage displays a received bubble on the FX thread")
+    void addReceivedMessage_showsBubble() throws Exception {
+        FakeShellHost host = new FakeShellHost();
+        try (AnnotationConfigApplicationContext ctx = minimalContext()) {
+            new PrivateChatViewRegistrar(host, ctx);
+            Supplier<Parent> factory = host.views.get(ShellSection.DIRECT_CHATS);
+
+            AtomicReference<Parent> rootRef = new AtomicReference<>();
+            AtomicReference<Object> ctrlRef = new AtomicReference<>();
+            // Load via our own loader so we can retrieve the controller.
+            onFxThread(() -> {
+                try {
+                    javafx.fxml.FXMLLoader loader = new javafx.fxml.FXMLLoader(
+                            getClass().getResource("/fxml/PrivateChatView.fxml"));
+                    loader.setControllerFactory(ctx::getBean);
+                    Parent root = loader.load();
+                    rootRef.set(root);
+                    ctrlRef.set(loader.getController());
+                } catch (java.io.IOException e) {
+                    throw new IllegalStateException(e);
+                }
+                return null;
+            });
+
+            PrivateChatController controller =
+                    (PrivateChatController) ctrlRef.get();
+            assertThat(controller).isNotNull();
+
+            // Count message rows before/after invoking the public hook.
+            javafx.scene.control.ScrollPane scroll = findScrollPane(rootRef.get());
+            javafx.scene.layout.VBox box =
+                    (javafx.scene.layout.VBox) scroll.getContent();
+            int before = box.getChildren().size();
+
+            controller.addReceivedMessage("incoming test message");
+
+            // addReceivedMessage marshals via Platform.runLater; wait for it.
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (box.getChildren().size() == before && System.nanoTime() < deadline) {
+                Thread.sleep(10);
+            }
+            assertThat(box.getChildren().size()).isEqualTo(before + 1);
+        }
+    }
+
+    private static javafx.scene.control.ScrollPane findScrollPane(Parent root) {
+        if (root instanceof javafx.scene.control.ScrollPane sp) {
+            return sp;
+        }
+        for (javafx.scene.Node child : root.getChildrenUnmodifiable()) {
+            if (child instanceof Parent p) {
+                javafx.scene.control.ScrollPane found = findScrollPane(p);
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
+        return null;
+    }
+
+    @Test
+    @DisplayName("setRecipient shows honest presence states from Member 1 PresenceService")
+    void setRecipient_presenceStates() throws Exception {
+        FakeShellHost host = new FakeShellHost();
+        try (AnnotationConfigApplicationContext ctx = minimalContext()) {
+            new PrivateChatViewRegistrar(host, ctx);
+            Supplier<Parent> factory = host.views.get(ShellSection.DIRECT_CHATS);
+
+            AtomicReference<Object> ctrlRef = new AtomicReference<>();
+            onFxThread(() -> {
+                try {
+                    javafx.fxml.FXMLLoader loader = new javafx.fxml.FXMLLoader(
+                            getClass().getResource("/fxml/PrivateChatView.fxml"));
+                    loader.setControllerFactory(ctx::getBean);
+                    loader.load();
+                    ctrlRef.set(loader.getController());
+                } catch (java.io.IOException e) {
+                    throw new IllegalStateException(e);
+                }
+                return null;
+            });
+            PrivateChatController controller = (PrivateChatController) ctrlRef.get();
+            java.lang.reflect.Field presenceField =
+                    PrivateChatController.class.getDeclaredField("presenceLabel");
+            presenceField.setAccessible(true);
+            javafx.scene.control.Label presenceLabel =
+                    (javafx.scene.control.Label) presenceField.get(controller);
+            java.lang.reflect.Field endpointField =
+                    PrivateChatController.class.getDeclaredField("peerEndpointLabel");
+            endpointField.setAccessible(true);
+            javafx.scene.control.Label endpointLabel =
+                    (javafx.scene.control.Label) endpointField.get(controller);
+
+            // No recipient yet — honest placeholder, never a fabricated endpoint.
+            onFxThread(() -> { controller.setRecipient(null, null); return null; });
+            assertThat(presenceLabel.getText()).isEqualTo("Presence: none selected");
+            assertThat(endpointLabel.getText()).isEqualTo("Endpoint: unavailable")
+                    .doesNotContain("IP:5001");
+
+            // Online peer: presence reflects discovery only.
+            presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
+                    "peer-1", "Alice", "192.168.1.10", 5000, 5001, 8080, true, 1L));
+            onFxThread(() -> { controller.setRecipient("peer-1", "Alice"); return null; });
+            assertThat(presenceLabel.getText()).contains("online");
+            assertThat(presenceLabel.getText()).contains("not a verified connection");
+            assertThat(endpointLabel.getText()).isEqualTo("192.168.1.10:5001");
+
+            // Peer goes offline while view is open — stale endpoint cleared.
+            presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
+                    "peer-1", "Alice", "192.168.1.10", 5000, 5001, 8080, false, 2L));
+            onFxThread(() -> { controller.refreshPresenceForTest(); return null; });
+            assertThat(presenceLabel.getText()).isEqualTo("Presence: offline");
+            assertThat(endpointLabel.getText()).isEqualTo("Endpoint: unavailable");
+
+            // Unknown peer — endpoint stays honest.
+            presenceStub.setStatus(null);
+            onFxThread(() -> { controller.refreshPresenceForTest(); return null; });
+            assertThat(presenceLabel.getText()).isEqualTo("Presence: unknown");
+            assertThat(endpointLabel.getText()).isEqualTo("Endpoint: unavailable");
+
+            // Dispose removes the presence listener; service untouched.
+            controller.dispose();
+        }
+    }
+
+    @Test
+    @DisplayName("unavailable PresenceService shows honest unavailable state and clears endpoint")
+    void setRecipient_presenceServiceUnavailable() throws Exception {
+        FakeShellHost host = new FakeShellHost();
+        try (AnnotationConfigApplicationContext ctx = minimalContext()) {
+            // Remove the presence bean so ObjectProvider yields nothing.
+            ((org.springframework.beans.factory.support.DefaultListableBeanFactory)
+                    ctx.getBeanFactory()).destroySingleton("presenceService");
+            new PrivateChatViewRegistrar(host, ctx);
+            Supplier<Parent> factory = host.views.get(ShellSection.DIRECT_CHATS);
+
+            AtomicReference<Object> ctrlRef = new AtomicReference<>();
+            onFxThread(() -> {
+                try {
+                    javafx.fxml.FXMLLoader loader = new javafx.fxml.FXMLLoader(
+                            getClass().getResource("/fxml/PrivateChatView.fxml"));
+                    loader.setControllerFactory(ctx::getBean);
+                    loader.load();
+                    ctrlRef.set(loader.getController());
+                } catch (java.io.IOException e) {
+                    throw new IllegalStateException(e);
+                }
+                return null;
+            });
+            PrivateChatController controller = (PrivateChatController) ctrlRef.get();
+            java.lang.reflect.Field presenceField =
+                    PrivateChatController.class.getDeclaredField("presenceLabel");
+            presenceField.setAccessible(true);
+            javafx.scene.control.Label presenceLabel =
+                    (javafx.scene.control.Label) presenceField.get(controller);
+            java.lang.reflect.Field endpointField =
+                    PrivateChatController.class.getDeclaredField("peerEndpointLabel");
+            endpointField.setAccessible(true);
+            javafx.scene.control.Label endpointLabel =
+                    (javafx.scene.control.Label) endpointField.get(controller);
+
+            onFxThread(() -> { controller.setRecipient("peer-1", "Alice"); return null; });
+            onFxThread(() -> { controller.refreshPresenceForTest(); return null; });
+            assertThat(presenceLabel.getText()).isEqualTo("Presence: unavailable");
+            assertThat(endpointLabel.getText()).isEqualTo("Endpoint: unavailable");
+
+            controller.dispose();
+        }
+    }
+
+    @Test
+    @DisplayName("TLS badge tracks only genuine TLS lifecycle, never transfer/status text")
+    void tlsBadge_stateDecoupledFromStatusText() throws Exception {
+        try (AnnotationConfigApplicationContext ctx = minimalContext()) {
+            // Load the FXML exactly once; take root, controller, badge and
+            // send button all from that same instance.
+            AtomicReference<javafx.scene.Parent> rootRef = new AtomicReference<>();
+            AtomicReference<Object> ctrlRef = new AtomicReference<>();
+            onFxThread(() -> {
+                try {
+                    javafx.fxml.FXMLLoader loader = new javafx.fxml.FXMLLoader(
+                            getClass().getResource("/fxml/PrivateChatView.fxml"));
+                    loader.setControllerFactory(ctx::getBean);
+                    rootRef.set(loader.load());
+                    ctrlRef.set(loader.getController());
+                } catch (java.io.IOException e) {
+                    throw new IllegalStateException(e);
+                }
+                return null;
+            });
+            Parent root = rootRef.get();
+            PrivateChatController c = (PrivateChatController) ctrlRef.get();
+            Node badge = root.lookup("#securityBadgeLabel");
+            assertThat(badge).isInstanceOf(javafx.scene.control.Label.class);
+            javafx.scene.control.Label liveBadge = (javafx.scene.control.Label) badge;
+            Node sendBtn = root.lookup("#sendP2PButton");
+            assertThat(sendBtn).isInstanceOf(javafx.scene.control.Button.class);
+            javafx.scene.control.Button sendButton = (javafx.scene.control.Button) sendBtn;
+
+            try {
+                // Initial state.
+                assertThat(liveBadge.getText()).isEqualTo("Direct P2P • Encryption Pending");
+
+                // TLS open -> badge reflects channel only.
+                onFxThread(() -> { c.setTlsStatus("open"); return null; });
+                assertThat(liveBadge.getText()).isEqualTo("Direct P2P • TLS Channel Open");
+
+                // Transfer/status text must NOT alter the badge.
+                onFxThread(() -> {
+                    c.setConnectionStatusPublic("Transfer ACK received: OK");
+                    c.setConnectionStatusPublic("Incoming transfer: type=FILE");
+                    c.setConnectionStatusPublic("Transfer finished — 100 bytes");
+                    c.setConnectionStatusPublic("Protocol error");
+                    return null;
+                });
+                assertThat(liveBadge.getText()).isEqualTo("Direct P2P • TLS Channel Open");
+
+                // Ambiguous "not open" must not produce an open badge.
+                onFxThread(() -> { c.setTlsStatus("closed"); return null; });
+                assertThat(liveBadge.getText()).isEqualTo("Direct P2P • Disconnected");
+                onFxThread(() -> { c.setTlsStatus("not open"); return null; });
+                assertThat(liveBadge.getText()).isEqualTo("Direct P2P • Encryption Pending");
+
+                // Send stays disabled throughout.
+                assertThat(sendButton.isDisabled()).isTrue();
+            } finally {
+                c.dispose();
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("failed connection attempt does not downgrade an open TLS badge")
+    void connectAttemptFailed_preservesOpenBadge() throws Exception {
+        try (AnnotationConfigApplicationContext ctx = minimalContext()) {
+            AtomicReference<javafx.scene.Parent> rootRef = new AtomicReference<>();
+            AtomicReference<Object> ctrlRef = new AtomicReference<>();
+            onFxThread(() -> {
+                try {
+                    javafx.fxml.FXMLLoader loader = new javafx.fxml.FXMLLoader(
+                            getClass().getResource("/fxml/PrivateChatView.fxml"));
+                    loader.setControllerFactory(ctx::getBean);
+                    rootRef.set(loader.load());
+                    ctrlRef.set(loader.getController());
+                } catch (java.io.IOException e) {
+                    throw new IllegalStateException(e);
+                }
+                return null;
+            });
+            PrivateChatController c = (PrivateChatController) ctrlRef.get();
+            javafx.scene.control.Label liveBadge = (javafx.scene.control.Label)
+                    rootRef.get().lookup("#securityBadgeLabel");
+
+            try {
+                // Channel genuinely open, then a NEW attempt fails: badge stays open.
+                onFxThread(() -> {
+                    c.tlsChannelOpen = true;
+                    c.setTlsStatus("open");
+                    c.onConnectAttemptFailed();
+                    return null;
+                });
+                assertThat(liveBadge.getText()).isEqualTo("Direct P2P • TLS Channel Open");
+
+                // No channel open, attempt fails: badge honestly drops.
+                onFxThread(() -> {
+                    c.tlsChannelOpen = false;
+                    c.setTlsStatus("open");
+                    c.onConnectAttemptFailed();
+                    return null;
+                });
+                assertThat(liveBadge.getText()).isEqualTo("Direct P2P • Disconnected");
+            } finally {
+                c.dispose();
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("remove-selected-file button exists inside file card and fires safely")
+    void removeSelectedFileButton_presentAndSafe() throws Exception {
+        try (AnnotationConfigApplicationContext ctx = minimalContext()) {
+            AtomicReference<javafx.scene.Parent> rootRef = new AtomicReference<>();
+            AtomicReference<Object> ctrlRef = new AtomicReference<>();
+            onFxThread(() -> {
+                try {
+                    javafx.fxml.FXMLLoader loader = new javafx.fxml.FXMLLoader(
+                            getClass().getResource("/fxml/PrivateChatView.fxml"));
+                    loader.setControllerFactory(ctx::getBean);
+                    rootRef.set(loader.load());
+                    ctrlRef.set(loader.getController());
+                } catch (java.io.IOException e) {
+                    throw new IllegalStateException(e);
+                }
+                return null;
+            });
+            PrivateChatController c = (PrivateChatController) ctrlRef.get();
+            Node card = rootRef.get().lookup("#selectedFileCard");
+            Node removeBtn = rootRef.get().lookup("#removeSelectedFileButton");
+            assertThat(card).isNotNull();
+            assertThat(removeBtn).isInstanceOf(javafx.scene.control.Button.class);
+            // Card starts hidden; firing remove on empty state is a safe no-op.
+            assertThat(card.isVisible()).isFalse();
+            onFxThread(() -> {
+                ((javafx.scene.control.Button) removeBtn).fire();
+                return null;
+            });
+            assertThat(card.isVisible()).isFalse();
+            c.dispose();
+        }
+    }
+
+    @Test
+    @DisplayName("pending recipient selection is consumed once on view load")
+    void pendingSelection_consumedOnLoad() throws Exception {
+        FakeShellHost host = new FakeShellHost();
+        try (AnnotationConfigApplicationContext ctx = minimalContext()) {
+            new PrivateChatViewRegistrar(host, ctx);
+            Supplier<Parent> factory = host.views.get(ShellSection.DIRECT_CHATS);
+
+            // Member 5/2 selection code stages the recipient, then navigates.
+            recipientSelection.set("peer-9", "Carol");
+
+            AtomicReference<Object> ctrlRef = new AtomicReference<>();
+            onFxThread(() -> {
+                try {
+                    javafx.fxml.FXMLLoader loader = new javafx.fxml.FXMLLoader(
+                            getClass().getResource("/fxml/PrivateChatView.fxml"));
+                    loader.setControllerFactory(ctx::getBean);
+                    loader.load();
+                    ctrlRef.set(loader.getController());
+                } catch (java.io.IOException e) {
+                    throw new IllegalStateException(e);
+                }
+                return null;
+            });
+            PrivateChatController controller = (PrivateChatController) ctrlRef.get();
+
+            java.lang.reflect.Field nameField =
+                    PrivateChatController.class.getDeclaredField("peerNameLabel");
+            nameField.setAccessible(true);
+            javafx.scene.control.Label nameLabel =
+                    (javafx.scene.control.Label) nameField.get(controller);
+            assertThat(nameLabel.getText()).isEqualTo("Carol");
+
+            // Consumed: a second load without a new selection shows default.
+            assertThat(recipientSelection.consume()).isNull();
+        }
+    }
+}

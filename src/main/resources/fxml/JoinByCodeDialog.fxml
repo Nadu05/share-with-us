@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<?import javafx.geometry.Insets?>
+<?import javafx.scene.control.Button?>
+<?import javafx.scene.control.Label?>
+<?import javafx.scene.control.TextField?>
+<?import javafx.scene.layout.HBox?>
+<?import javafx.scene.layout.VBox?>
+
+<VBox xmlns="http://javafx.com/javafx/21"
+      xmlns:fx="http://javafx.com/fxml/1"
+      fx:controller="com.sharewithus.ui.JoinByCodeDialogController"
+      prefWidth="450.0"
+      spacing="16.0"
+      styleClass="surface-panel"
+      stylesheets="@../styles/theme.css">
+
+    <padding>
+        <Insets top="24.0" right="24.0" bottom="24.0" left="24.0"/>
+    </padding>
+
+    <VBox spacing="4.0">
+        <Label text="Join Room by Invite Code" styleClass="heading-lg"/>
+        <Label text="Enter the unique invite code shared by the Room Host. The host will review and approve your join request."
+               styleClass="text-muted"
+               wrapText="true"/>
+    </VBox>
+
+    <VBox spacing="6.0">
+        <Label text="Invite Code" styleClass="text-muted"/>
+        <TextField fx:id="inviteCodeField"
+                   promptText="e.g., STUD-7K2P"
+                   styleClass="input-field, mono-text"
+                   onAction="#handleJoin"/>
+    </VBox>
+
+    <VBox spacing="6.0">
+        <Label text="Host IP:Port (Optional — leave blank to use LAN Discovery)" styleClass="text-muted"/>
+        <TextField fx:id="hostEndpointField"
+                   promptText="e.g., 192.168.1.14:5000 or 127.0.0.1:5000"
+                   styleClass="input-field, mono-text"
+                   onAction="#handleJoin"/>
+    </VBox>
+
+    <Label fx:id="statusLabel"
+           text=""
+           styleClass="text-meta"
+           wrapText="true"
+           visible="false"
+           managed="false"/>
+
+    <HBox spacing="12.0" alignment="CENTER_RIGHT">
+        <Button fx:id="cancelButton"
+                text="Cancel"
+                styleClass="btn-secondary"
+                onAction="#handleCancel"/>
+        <Button fx:id="joinButton"
+                text="Send Join Request"
+                styleClass="btn-primary"
+                onAction="#handleJoin"/>
+    </HBox>
+</VBox>
