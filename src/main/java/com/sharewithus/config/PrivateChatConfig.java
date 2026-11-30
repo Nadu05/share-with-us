@@ -18,16 +18,16 @@ import java.security.GeneralSecurityException;
  * and therefore no PKCS12 keystore is generated/loaded and no TCP 5001 socket
  * is bound — merely because the application context starts. The chain
  * {@code PrivateChatService -> PrivateTlsPeer -> SSLContext -> keystore} is
- * only built when {@link PrivateChatService} is first requested (e.g. when the
- * user starts the private listener from the UI).
+ * only built when the authenticated {@code NetworkLifecycleListener} requests
+ * {@link PrivateChatService}; the TLS listener is not bound before login.
  *
  * {@code PrivateChatService.stop()} is registered as the bean destroy method so
  * application shutdown closes the TLS listener, active sockets, and reader
  * threads.
  *
- * Member 2 supplies {@code PeerLookupGateway} through its scanned
- * {@code @Service @Primary RoomService}; this configuration intentionally does
- * not declare a duplicate or fallback lookup implementation.
+ * The current branch has no concrete Member 2 {@code PeerLookupGateway} bean;
+ * this configuration intentionally does not declare a duplicate or fallback
+ * lookup implementation.
  */
 @Configuration
 public class PrivateChatConfig {

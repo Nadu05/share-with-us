@@ -21,7 +21,7 @@ Owns **private text messages and private file transfers (up to 25 MB)** sent **d
   - `PrivateTlsPeer` — TCP `5001` `SSLServerSocket` listener and outbound `SSLSocket` direct P2P client.
   - `CryptoHelper` — JSSE `SSLContext` keystore setup, `AES-256-GCM` encryption/decryption (12-byte IV + 128-bit tag), and SHA-256 digest verification.
   - `PrivateChatService` — direct private text and private file transfer orchestration via `PEER_LOOKUP` (`0x06`).
-- **H2 / JPA Entities:** `Message` and `FileRecord` rows where `recipient_id != null` (stored strictly on sender and recipient devices, never on the host).
+- **Intended local persistence:** private `Message` and `FileRecord` data belongs only on sender and recipient devices, never on the host. A production persistence workflow is not enabled yet.
 
 ### Strict Boundary (Does NOT Own)
 - Does **not** send private messages or private files through the Room Host on TCP `5000` (direct P2P only).
@@ -31,7 +31,7 @@ Owns **private text messages and private file transfers (up to 25 MB)** sent **d
 ## 4. Interface Contracts with Other Members
 - **Consumes from Member 1 (`UDP 5002`):** Checks whether the target recipient is currently online before initiating a direct transfer.
 - **Consumes from Member 2 (`TCP 5000`):** Calls `PEER_LOOKUP` (`0x06`) to obtain the recipient's current LAN IP and `tlsPort` (`5001`).
-- **Provides to Member 5 (`HTTP 8080` & Saved Area):** Local `FileRecord` references for private files so the recipient/sender can save them to their Saved area.
+- **Uses Member 5 Saved Area:** `SavedItemService.saveFile(...)` is the available local file handoff, but it is not reachable from an authorized production receive path yet.
 
 ## 5. Testing & Verification Checklist
 - [ ] Send a private text message and private file between Member B and Member C; verify the Room Host (Device A) receives zero private payload bytes.
@@ -43,38 +43,37 @@ Owns **private text messages and private file transfers (up to 25 MB)** sent **d
 
 ## 6. Implementation Status & Integration Contracts (Member 4)
 
-### Implemented (independently verified, 203+ automated tests)
-- `PrivateTlsPeer` — TLS 1.3 listener/client on TCP 5001, handshake timeouts, safe socket lifecycle.
-- `TlsKeyStoreManager` — in-process PKCS12 (RSA-2048 self-signed), env/sysprop password resolution, atomic no-overwrite publish, alias/key/cert validation.
-- `CryptoHelper` — AES-256-GCM (fresh 12-byte IV per payload, 128-bit tag), SHA-256 helpers.
-- `PrivateTransferSession` — per-connection payload crypto; accepts a caller-supplied `SecretKey` (key exchange is NOT implemented).
-- `PrivateFileTransfer` — bounded-memory chunking (48 KB internal), filename sanitization, `Reassembler` with sequence/size/SHA-256-before-publish/no-overwrite/temp-cleanup.
-- `PrivateChatService` — transport state: serialized writes, one transfer per connection, 25 MB FILE-only limit, and accepted-socket lifecycle cleanup on close, malformed frames, and timeout.
-- `PrivateChatView`/`Controller`/`Registrar`/`PrivateChatConfig` — dark-theme UI per design tokens, lazy Spring beans, prototype controller, `DIRECT_CHATS` shell registration, honest status text, Send P2P disabled.
+### Production-integrated
+- `PrivateChatNetworkLifecycleListener` implements the existing authenticated `NetworkLifecycleListener` hook. It validates the authenticated `UserSession`, lazily obtains and starts the private TLS service after login, and stops it on sign-out. The `PrivateChatService` bean destroy method also stops the listener during application shutdown.
+- `PrivateChatController` continues to use Member 1 presence for current online/offline and endpoint display, and uses `PeerLookupGateway` only when a concrete bean is supplied. Lookup runs off the JavaFX thread, stale results are discarded, and the endpoint is displayed only when it matches current online presence. Lookup does not open a TLS connection.
+- Application-facing service callbacks expose status summaries only; raw frames and ciphertext remain inside the transfer package. UI control updates are marshalled to the JavaFX Application Thread.
+- Send P2P remains disabled. Recipient/file selection is display-only, and no private text/file is reported as sent or delivered.
 
-### Security assumptions & limitations
-- TLS encrypts the channel but does **not** verify peer identity — the self-signed certificate trust policy is an unresolved team decision. UI states this explicitly.
-- `encryptedSessionKey` wire semantics are unspecified; production code never places raw key bytes in it. No session-key exchange exists yet — real message/file sending is disabled.
-- `PrivateFrameCodec` wire format is locally proposed, not team-approved.
-- Byte counts reported on completion are encrypted payload bytes, not plaintext.
+### Implemented and tested primitives (not production transfer workflows)
+- `PrivateTlsPeer` — TLS 1.3 listener/client primitives, handshake/connect timeouts, and socket cleanup. Raw connect/frame methods are package-scoped.
+- `TlsKeyStoreManager` — self-signed PKCS12 credentials and key/certificate validation. This does not establish a peer identity.
+- `CryptoHelper` and `PrivateTransferSession` — AES-256-GCM and SHA-256 primitives; the session still accepts a supplied key and no key exchange exists.
+- `PrivateFileTransfer` — bounded-memory chunking, safe filename handling, outbound file preflight (local size/hash/snapshot checks), and inbound reassembly primitives with sequence, size, digest, no-overwrite, and temp cleanup checks.
+- `PrivateChatService` — transport state, serialized writes, one active transfer per socket, timeout/disconnect cleanup, and fail-closed public payload APIs. Public send/decrypt/accept/complete methods throw until peer identity verification and session-key exchange are implemented. The package-scoped `*Unverified` methods are primitive/test seams, not production entry points.
+- Private text is not persisted as sent/delivered content. The former zero-digest placeholder has been removed from the unverified text primitive; there is still no approved private message envelope or authenticated persistence workflow.
 
-### Inbound receive lifecycle status
-- `PrivateTlsPeer` reports accepted TLS socket open/close events to `PrivateChatService`. The service registers per-socket state, decodes frames with `PrivateFrameCodec`, validates transfer direction, sequence, and the configured 25 MiB limit, and removes state when the connection closes or a read times out. Malformed frames close the socket; no file is published from those events.
-- Application-level inbound file receive is **not enabled**. A TLS handshake only encrypts the channel; it does not authorize the sender. The current code has no verified peer-identity contract and no session-key exchange/provider to create a `PrivateTransferSession`. Therefore production code must not create a reassembler, decrypt chunks, send a success ACK, or invoke the Saved Area handoff for an inbound transfer yet.
-- `PrivateChatService.completeInboundFile(...)` remains a verified-completion primitive for a future authorized coordinator. It checks metadata against the active `TRANSFER_INIT`, then delegates byte-count/SHA-256 verification and safe publication to `PrivateFileTransfer.Reassembler`. Only after publication and a successful ACK does it notify `onPrivateFileReceived`; the controller uses Member 3's `SavedItemService.saveFile(...)` with an authenticated local user and an unverified-peer label.
-- The receive coordinator still requires two approved prerequisites: peer identity verification and session-key establishment. Once supplied, it must own one reassembler per authorized FILE transfer and abort it on disconnect, timeout, malformed frames, or verification failure; the accepted-socket lifecycle callbacks provide the cleanup boundary. Until then, only transport lifecycle/state cleanup is active.
+### Security and workflow blockers
+- TLS 1.3 encrypts a channel but does **not** verify the peer's Share With Us identity. There is no approved certificate trust policy or mapping from certificate identity to authenticated user ID.
+- No approved session-key exchange exists. `encryptedSessionKey` semantics are unspecified; no raw key is placed in that field.
+- `PrivateFrameCodec` frame/envelope/chunk/ACK values are locally implemented proposals, not an approved TCP 5001 contract. ACK frames have no transfer ID/correlation field, so the current one-transfer-per-socket state model cannot correlate ACKs beyond that constraint.
+- Automatic inbound receive is **not enabled**. TLS frames may be decoded and transport state observed, but there is no authorized session, decryption, reassembler creation, success ACK, publication, or Saved Area handoff in the production path.
+- Automatic outbound sending is **not enabled**. The public service APIs fail closed; endpoint discovery is not identity proof and does not connect.
+- `Message`/`MessageRepository` do not yet have an approved private-message lifecycle or delivered-state contract. No private message persistence is wired.
 
-### Contracts required from other members
-- **Member 2:** `PEER_LOOKUP` (`0x06`) client API — request/response encoding, response type code, Java interface — to replace the manual host/port test connect.
-- **Member 3:** integrated through `SavedItemService.saveFile(...)` and `SavedItem` for user-scoped, deduplicated Saved Area snapshots. No new `FileRecord` write path is introduced by this inbound lifecycle scaffold.
-- **Member 5:** recipient-selection contract — a way to pass the chosen peer identity into `DIRECT_CHATS` (current `ShellHost.navigateTo` carries no payload). `SessionProvider`/`UserSession` is consumed for local sender identity only.
-- **Team lead:** session-key exchange mechanism, peer certificate trust/identity policy, private message envelope format, chunk-size approval.
+### Current branch integration boundaries
+- **Member 1:** `PresenceService`/`PeerStatus` are integrated. Presence is availability only, never identity proof.
+- **Member 2:** `PeerLookupGateway` and endpoint models exist in Member 4, but the concrete `RoomService`/`control` implementation is absent from this branch. No TCP 5000 lookup protocol is asserted here. The optional lookup path validates current presence before displaying an endpoint; Member 2 must merge/provide its concrete gateway and response contract before production lookup can be claimed.
+- **Member 3:** No group-file or `FileRecord` integration was changed. Member 3's group-file functionality is not a dependency for the current private transfer scaffold.
+- **Member 5:** `SavedItemService.saveFile(...)` is the actual Saved Area handoff API and is used only by the dormant verified-file callback. Saved Area ownership is Member 5. The member-click recipient producer is not integrated into `ShellHost.navigateTo`; `PrivateChatRecipientSelection` can consume staged selections but does not establish a completed navigation contract.
+- **Team Lead:** Must provide the peer certificate trust/identity mapping, session-key exchange and `encryptedSessionKey` semantics, and an approved versioned TCP 5001 frame/chunk/ACK contract before any private payload workflow can be enabled.
 
-### Running Member 4 tests independently
-`mvn test -Dtest='PrivateChatServiceTest,PrivateFileTransferTest,PrivateTransferSessionTest,PrivateTlsPeerTest,PrivateFrameCodecTest,PrivateFrameTest,CryptoHelperTest,TlsKeyStoreManagerTest,PrivateChatConfigTest,PrivateChatViewRegistrarTest'`
+### Tests
+Focused Member 4 command:
+`mvn test "-Dtest=PrivateChatServiceTest,PrivateFileTransferTest,PrivateTransferSessionTest,PrivateTlsPeerTest,PrivateFrameCodecTest,PrivateFrameTest,CryptoHelperTest,TlsKeyStoreManagerTest,PrivateChatConfigTest,PrivateChatViewRegistrarTest,PrivateChatNetworkLifecycleListenerTest"`
 
-### PEER_LOOKUP integration boundary (added)
-- Member 2 implementation (branch `origin/member-2/nio-chat`, commit `f9f5939`) provides `com.sharewithus.control.RoomService`, a Spring `@Service`/`@Primary` that implements `PeerLookupGateway`. It uses `NioControlClient` and `ControlPayloads.PeerLookupPayload`; no separate `PEER_INFO` message type is used.
-- The request and response both use `MessageType.PEER_LOOKUP` (`0x06`) with the existing TCP 5000 frame `[4-byte big-endian body length][2-byte type][UTF-8 JSON]`. Request JSON fields are `correlationId`, `roomId`, `requesterUserId`, and `targetUserId`. Response JSON uses `correlationId`, `roomId`, `targetUserId`, `found`, `targetIp`, `targetTlsPort`, and `error`; `found` distinguishes endpoint-found from lookup-failed.
-- Member 4's `PrivateChatController` invokes the gateway off the JavaFX thread, applies a five-second timeout, rejects malformed IP/port results, and discards results for a prior recipient. It uses an endpoint only when the current Member 1 presence is online and its IP/TLS port match the lookup result. Missing presence, offline presence, or a mismatch fails closed and clears the displayed endpoint. The endpoint remains addressing data only; TLS identity and session-key exchange are still unresolved, and Send P2P stays disabled.
-- Contract limitations requiring Member 2 changes (without changing the agreed wire format): the host can return a stored `lastKnownIp`/TLS port for a member whose presence is offline, and the client can fall back to cached endpoints after a control-client send failure. The client correlates a response by `correlationId`, but does not check the echoed `roomId` or `targetUserId` against the request; the server does not validate `requesterUserId` against the connected `PeerSession`. Offline is not distinct from not-found, and server unavailability can collapse into the generic endpoint-not-found failure. Member 2 must retain request metadata by correlation ID, validate all echoed IDs, authenticate the requester from the session rather than trusting its payload field, and define explicit offline/transport-failure semantics before cached endpoints can be treated as current.
+At the latest implementation update, the focused suite passes 211 tests and `mvn clean test` passes 287 tests. This is primitive, lifecycle, UI-boundary, and fail-closed API coverage; it is not an end-to-end two-peer payload-transfer test.

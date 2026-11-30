@@ -6,10 +6,12 @@ import com.sharewithus.discovery.PresenceService;
 import com.sharewithus.discovery.model.PeerStatus;
 import com.sharewithus.saved.SaveOutcome;
 import com.sharewithus.saved.SavedItemService;
+import com.sharewithus.transfer.PrivateChatNetworkLifecycleListener;
 import com.sharewithus.transfer.PeerEndpoint;
 import com.sharewithus.transfer.PeerLookupGateway;
 import com.sharewithus.transfer.PrivateChatService;
 import com.sharewithus.transfer.PrivateFrame;
+import com.sharewithus.transfer.PrivateFileTransfer;
 import javafx.application.Platform;
 import javafx.fxml.FXML;
 import javafx.fxml.Initializable;
@@ -41,7 +43,6 @@ import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.URL;
 import java.net.UnknownHostException;
-import java.nio.file.Path;
 import java.time.Instant;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
@@ -56,11 +57,9 @@ import java.util.concurrent.TimeoutException;
 /**
  * Controller for the Member 4 private chat view ({@code PrivateChatView.fxml}).
  *
- * Wires the UI to {@link PrivateChatService} and hands verified inbound files
- * to the Saved Area. The service bean is requested lazily via
- * {@link ObjectProvider} so the PKCS12 keystore and TCP 5001 listener are only
- * created when the user explicitly starts the listener or initiates a manual
- * connection test.
+ * Attaches the UI to the authenticated lifecycle-owned {@link PrivateChatService}
+ * and hands off a file only after the service's verified-completion callback.
+ * The controller never initializes or starts the TLS service itself.
  *
  * <b>Security truthfulness:</b> the Send button is disabled — no
  * TRANSFER_INIT / DATA_CHUNK frames are sent and no session-key exchange
@@ -72,18 +71,18 @@ import java.util.concurrent.TimeoutException;
  * {@code PrivateChatView.fxml} (e.g. navigating away and back to Direct
  * Chats) gets a fresh controller, so no stale view state or duplicate
  * listener registrations can accumulate. The underlying
- * {@code PrivateChatService} remains a singleton and is still only created
- * lazily via {@link ObjectProvider}.</p>
+ * {@code PrivateChatService} remains a singleton and is created lazily by the
+ * authenticated lifecycle's {@link ObjectProvider}.</p>
  */
 @Component
 @Scope(ConfigurableBeanFactory.SCOPE_PROTOTYPE)
 public class PrivateChatController implements Initializable {
 
     /** Documented private-transfer limit: 25 MB (26,214,400 bytes). */
-    private static final long MAX_FILE_SIZE_BYTES = 26_214_400L;
+    private static final long MAX_FILE_SIZE_BYTES = PrivateFileTransfer.MAX_FILE_SIZE_BYTES;
     private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern("HH:mm");
 
-    private final ObjectProvider<PrivateChatService> serviceProvider;
+    private final ObjectProvider<PrivateChatNetworkLifecycleListener> lifecycleProvider;
     private final ObjectProvider<SessionProvider> sessionProvider;
     private final ObjectProvider<PresenceService> presenceProvider;
     private final ObjectProvider<PeerLookupGateway> lookupProvider;
@@ -91,7 +90,7 @@ public class PrivateChatController implements Initializable {
     private final ObjectProvider<SavedItemService> savedItemServiceProvider;
     private volatile int lookupGeneration;
     private volatile PrivateChatService service;
-    private volatile PrivateChatService.Listener installedListener;
+    private volatile PrivateChatService.StatusListener installedListener;
     private volatile boolean listenerRegistered = false;
     private volatile PresenceService presenceService;
     private volatile Runnable installedPresenceListener;
@@ -103,13 +102,13 @@ public class PrivateChatController implements Initializable {
     @FXML
     private BorderPane privateChatRoot;
 
-    public PrivateChatController(ObjectProvider<PrivateChatService> serviceProvider,
+    public PrivateChatController(ObjectProvider<PrivateChatNetworkLifecycleListener> lifecycleProvider,
                                  ObjectProvider<SessionProvider> sessionProvider,
                                  ObjectProvider<PresenceService> presenceProvider,
                                  ObjectProvider<PeerLookupGateway> lookupProvider,
                                  ObjectProvider<PrivateChatRecipientSelection> recipientSelectionProvider,
                                  ObjectProvider<SavedItemService> savedItemServiceProvider) {
-        this.serviceProvider = serviceProvider;
+        this.lifecycleProvider = lifecycleProvider;
         this.sessionProvider = sessionProvider;
         this.presenceProvider = presenceProvider;
         this.lookupProvider = lookupProvider;
@@ -231,8 +230,9 @@ public class PrivateChatController implements Initializable {
             setRecipient(pending.userId(), pending.displayName());
         }
 
-        // Display the authenticated local identity when Member 5's session is
-        // available; absence of a session is shown honestly, never faked.
+        // The listener is started by the authenticated application lifecycle.
+        // Attach only after authentication; do not initialize TLS before login.
+        attachToAuthenticatedService();
     }
 
     /**
@@ -443,25 +443,24 @@ public class PrivateChatController implements Initializable {
 
     @FXML
     private void handleStartListener() {
-        try {
-            PrivateChatService svc = ensureService();
-            if (!svc.isRunning()) {
-                svc.start();
-            }
-            updateListenerStatus("Listening on TCP " + svc.getPort());
-        } catch (IOException | RuntimeException e) {
-            showAlert("Failed to start TLS listener",
-                    "Could not bind the private TLS listener: " + safeMessage(e));
+        if (!hasAuthenticatedUser()) {
+            showAlert("Authentication required",
+                    "The private TLS listener starts only after authentication.");
+            return;
         }
+        PrivateChatNetworkLifecycleListener lifecycle = lifecycleProvider.getIfAvailable();
+        PrivateChatService current = lifecycle == null ? null : lifecycle.getRunningService();
+        if (current == null) {
+            updateListenerStatus("Listener unavailable — authentication lifecycle did not start it");
+            return;
+        }
+        service = current;
+        updateListenerStatus("Listening on TCP " + current.getPort());
     }
 
     @FXML
     private void handleStopListener() {
-        PrivateChatService svc = service;
-        if (svc != null) {
-            svc.stop();
-        }
-        updateListenerStatus("Stopped");
+        updateListenerStatus("Listener stops automatically on sign-out");
     }
 
     // ------------------------------------------------------------------
@@ -470,70 +469,27 @@ public class PrivateChatController implements Initializable {
 
     @FXML
     private void handleConnect() {
-        // Preferred path: a real PeerLookupGateway bean (Member 2 PEER_LOOKUP)
-        // plus a selected recipient. Falls back to manual host/port entry.
+        // Endpoint discovery is useful for display only. TLS peer identity and
+        // session-key exchange are not approved, so this view never opens a
+        // connection or transmits a private payload.
         PeerLookupGateway gateway = lookupProvider.getIfAvailable();
         String recipient = recipientUserId;
         if (gateway != null && recipient != null) {
-            lookupAndConnect(gateway, recipient);
+            lookupRecipientEndpoint(gateway, recipient);
             return;
         }
-
-        if (hostField == null || portField == null) {
-            showAlert("Manual connection unavailable",
-                    "Manual connection controls are hidden in the final Direct Chats UI.");
-            return;
-        }
-        String host = hostField.getText() == null ? "" : hostField.getText().trim();
-        String portText = portField.getText() == null ? "" : portField.getText().trim();
-
-        if (host.isEmpty()) {
-            showAlert("Missing host", "Enter the remote peer's host address.");
-            return;
-        }
-        int port;
-        try {
-            port = Integer.parseInt(portText);
-            if (port <= 0 || port > 65535) {
-                throw new NumberFormatException();
-            }
-        } catch (NumberFormatException e) {
-            showAlert("Invalid port", "Enter a TCP port between 1 and 65535.");
-            return;
-        }
-
-        new Thread(() -> {
-            try {
-                PrivateChatService svc = ensureService();
-                if (!svc.isRunning()) {
-                    svc.start(); // outbound connect requires a running service
-                }
-                SSLSocket socket = svc.connectToPeer(host, port);
-                runOnFxThread(() -> {
-                    tlsChannelOpen = true;
-                    setTlsBadgeOpen();
-                    setConnectionStatus(
-                            "TLS channel open to " + host + ":" + port
-                                    + " — peer identity NOT verified (trust policy pending)");
-                });
-            } catch (Exception e) {
-                runOnFxThread(() -> {
-                    onConnectAttemptFailed();
-                    showAlert("Connection failed",
-                            "Could not establish a TLS connection to " + host + ":" + port
-                                    + ".\n" + safeMessage(e));
-                });
-            }
-        }, "PrivateChat-ManualConnect").start();
+        showAlert("Private transfer unavailable",
+                "Peer identity verification and session-key exchange must be approved "
+                        + "before a direct connection can be used.");
     }
 
     /**
      * Resolves the selected recipient through {@link PeerLookupGateway} away
-     * from the JavaFX thread, validates the returned address, then opens a
-     * direct TLS connection. Stale responses are discarded when the selected
-     * recipient changes mid-flight.
+     * from the JavaFX thread and validates the returned address for display.
+     * Stale responses are discarded when the selected recipient changes
+     * mid-flight. Endpoint discovery does not open a TLS connection.
      */
-    private void lookupAndConnect(PeerLookupGateway gateway, String recipient) {
+    private void lookupRecipientEndpoint(PeerLookupGateway gateway, String recipient) {
         int generation = ++lookupGeneration;
         runOnFxThread(() -> {
             if (isCurrentLookup(generation, recipient)) {
@@ -608,8 +564,7 @@ public class PrivateChatController implements Initializable {
                 peerEndpointLabel.setText("Endpoint: " + formattedEndpoint);
             }
             setConnectionStatus("Endpoint resolved via TCP 5000: " + formattedEndpoint
-                    + " — opening TLS (peer identity not verified)");
-            connectToEndpoint(host, endpoint.tlsPort());
+                    + " — connection blocked pending peer identity and session-key contracts");
         });
     }
 
@@ -634,32 +589,6 @@ public class PrivateChatController implements Initializable {
             return "TCP 5000 control server unavailable";
         }
         return "Peer lookup failed: " + safeMessage(error);
-    }
-
-    private void connectToEndpoint(String host, int port) {
-        new Thread(() -> {
-            try {
-                PrivateChatService svc = ensureService();
-                if (!svc.isRunning()) {
-                    svc.start();
-                }
-                svc.connectToPeer(host, port);
-                runOnFxThread(() -> {
-                    tlsChannelOpen = true;
-                    setTlsBadgeOpen();
-                    setConnectionStatus(
-                            "TLS channel open to " + host + ":" + port
-                                    + " — peer identity NOT verified (trust policy pending)");
-                });
-            } catch (Exception e) {
-                runOnFxThread(() -> {
-                    onConnectAttemptFailed();
-                    showAlert("Connection failed",
-                            "Could not establish a TLS connection to " + host + ":" + port
-                                    + ".\n" + safeMessage(e));
-                });
-            }
-        }, "PrivateChat-PeerConnect").start();
     }
 
     // ------------------------------------------------------------------
@@ -741,21 +670,30 @@ public class PrivateChatController implements Initializable {
     // Service listener — persistence stays off FX; UI updates are marshalled.
     // ------------------------------------------------------------------
 
-    private synchronized PrivateChatService ensureService() throws IOException {
-        PrivateChatService svc = service;
-        if (svc == null) {
-            svc = serviceProvider.getObject();
-            if (!listenerRegistered) {
-                installServiceListener(svc);
-                listenerRegistered = true;
-            }
-            service = svc;
+    private void attachToAuthenticatedService() {
+        if (!hasAuthenticatedUser()) {
+            return;
         }
-        return svc;
+        PrivateChatNetworkLifecycleListener lifecycle = lifecycleProvider.getIfAvailable();
+        PrivateChatService existing = lifecycle == null ? null : lifecycle.getRunningService();
+        if (existing != null) {
+            synchronized (this) {
+                service = existing;
+                if (!listenerRegistered) {
+                    installServiceListener(existing);
+                    listenerRegistered = true;
+                }
+            }
+        }
+    }
+
+    private boolean hasAuthenticatedUser() {
+        SessionProvider sessions = sessionProvider.getIfAvailable();
+        return sessions != null && sessions.getCurrentUser().isPresent();
     }
 
     private void installServiceListener(PrivateChatService svc) {
-        PrivateChatService.Listener listener = new PrivateChatService.Listener() {
+        PrivateChatService.StatusListener listener = new PrivateChatService.StatusListener() {
             @Override public void onConnectionOpened(SSLSocket socket) {
                 String endpoint = socket.getInetAddress().getHostAddress() + ":" + socket.getPort();
                 runOnFxThread(() -> {
@@ -776,35 +714,37 @@ public class PrivateChatController implements Initializable {
                 });
             }
 
-            @Override public void onTransferInit(SSLSocket socket, PrivateFrame frame) {
-                String meta = "type=" + frame.getTransferType()
-                        + ", declaredSize=" + frame.getFileSizeBytes() + " bytes";
+            @Override public void onTransferInit(SSLSocket socket,
+                                                 PrivateChatService.TransferSummary summary) {
+                String meta = "type=" + summary.type()
+                        + ", declaredSize=" + summary.declaredSizeBytes() + " bytes";
                 runOnFxThread(() -> setConnectionStatus(
                         "Inbound transfer metadata received (" + meta
                                 + "); payload processing awaits verified identity and session key"));
             }
 
-            @Override public void onDataChunk(SSLSocket socket, PrivateFrame frame) {
+            @Override public void onDataChunk(SSLSocket socket, int sequenceNumber) {
                 runOnFxThread(() -> appendStatusNote(
                         "Encrypted chunk observed but not decrypted (seq "
-                                + frame.getSequenceNumber() + ")"));
+                                + sequenceNumber + ")"));
             }
 
-            @Override public void onTransferAck(SSLSocket socket, PrivateFrame frame) {
+            @Override public void onTransferAck(SSLSocket socket, PrivateFrame.AckStatus status) {
                 runOnFxThread(() -> setConnectionStatus(
-                        "Transfer ACK received: " + frame.getStatus()));
+                        "Transfer ACK received: " + status));
             }
 
-            @Override public void onTransferComplete(SSLSocket socket, PrivateFrame initFrame,
+            @Override public void onTransferComplete(SSLSocket socket,
+                                                   PrivateFrame.TransferType type,
                                                    long totalBytes) {
                 runOnFxThread(() -> setConnectionStatus(
-                        "Transport transfer concluded — " + totalBytes
+                        "Transport " + type + " concluded — " + totalBytes
                                 + " encrypted payload bytes observed (not plaintext or identity proof)"));
             }
 
-            @Override public void onPrivateFileReceived(SSLSocket socket, PrivateFrame initFrame,
-                                                        Path publishedPath, String transferId) {
-                saveReceivedPrivateFile(initFrame, publishedPath, transferId);
+            @Override public void onPrivateFileReceived(
+                    SSLSocket socket, PrivateChatService.ReceivedFileSummary summary) {
+                saveReceivedPrivateFile(summary);
             }
 
             @Override public void onProtocolError(SSLSocket socket, String reason) {
@@ -814,18 +754,19 @@ public class PrivateChatController implements Initializable {
                 });
             }
         };
-        svc.setListener(listener);
+        svc.setStatusListener(listener);
         installedListener = listener;
     }
 
-    private void saveReceivedPrivateFile(PrivateFrame initFrame, Path publishedPath, String transferId) {
-        if (initFrame == null
-                || initFrame.getType() != PrivateFrame.Type.TRANSFER_INIT
-                || initFrame.getTransferType() != PrivateFrame.TransferType.FILE
-                || publishedPath == null
-                || publishedPath.getFileName() == null
-                || transferId == null
-                || transferId.isBlank()) {
+    private void saveReceivedPrivateFile(PrivateChatService.ReceivedFileSummary summary) {
+        if (summary == null
+                || summary.publishedPath() == null
+                || summary.publishedPath().getFileName() == null
+                || summary.fileName() == null
+                || summary.fileName().isBlank()
+                || summary.sha256Hex() == null
+                || summary.transferId() == null
+                || summary.transferId().isBlank()) {
             runOnFxThread(() -> setConnectionStatus(
                     "Private file was received, but its Saved Area metadata was invalid"));
             return;
@@ -846,15 +787,15 @@ public class PrivateChatController implements Initializable {
             return;
         }
 
-        String fileName = publishedPath.getFileName().toString();
+        String fileName = summary.fileName();
         try {
             SaveOutcome outcome = savedItemService.saveFile(
                     currentUser.userId(),
-                    transferId,
-                    publishedPath,
+                    summary.transferId(),
+                    summary.publishedPath(),
                     fileName,
                     null,
-                    initFrame.getSha256Hex(),
+                    summary.sha256Hex(),
                     "Private Chat",
                     "Unverified peer",
                     Instant.now());
@@ -878,9 +819,9 @@ public class PrivateChatController implements Initializable {
     public void dispose() {
         disposed = true;
         PrivateChatService svc = service;
-        PrivateChatService.Listener listener = installedListener;
+        PrivateChatService.StatusListener listener = installedListener;
         if (svc != null && listener != null) {
-            svc.removeListener(listener);
+            svc.removeStatusListener(listener);
         }
         installedListener = null;
         detachPresenceListener();

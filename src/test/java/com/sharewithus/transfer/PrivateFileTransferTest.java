@@ -77,6 +77,62 @@ class PrivateFileTransferTest {
         assertThat(count.get()).isZero();
     }
 
+    @Test
+    @DisplayName("outbound preflight measures safe name, size, and SHA-256")
+    void outboundPreflightMeasuresMetadata() throws Exception {
+        Path file = writeFile(tempDir, "outbound.bin", sampleData(4097));
+
+        PrivateFileTransfer.PreparedFile prepared =
+                PrivateFileTransfer.preflightOutbound(file, MAX);
+
+        assertThat(prepared.fileName()).isEqualTo("outbound.bin");
+        assertThat(prepared.sizeBytes()).isEqualTo(4097);
+        assertThat(prepared.sha256Hex())
+                .isEqualTo(cryptoHelper.computeSha256(Files.readAllBytes(file)));
+        PrivateFileTransfer.verifyUnchanged(prepared);
+    }
+
+    @Test
+    @DisplayName("outbound preflight accepts empty files and enforces the size limit")
+    void outboundPreflightHandlesEmptyAndOversizeFiles() throws Exception {
+        Path empty = writeFile(tempDir, "empty-outbound.bin", new byte[0]);
+        PrivateFileTransfer.PreparedFile prepared =
+                PrivateFileTransfer.preflightOutbound(empty, MAX);
+        assertThat(prepared.sizeBytes()).isZero();
+        assertThat(prepared.sha256Hex())
+                .isEqualTo(cryptoHelper.computeSha256(new byte[0]));
+
+        Path tooLarge = writeFile(tempDir, "too-large.bin", sampleData(10));
+        assertThatThrownBy(() -> PrivateFileTransfer.preflightOutbound(tooLarge, 9))
+                .isInstanceOf(GeneralSecurityException.class)
+                .hasMessageContaining("exceeds configured limit");
+    }
+
+    @Test
+    @DisplayName("outbound preflight detects file changes before or during chunking")
+    void outboundPreflightDetectsChanges() throws Exception {
+        Path file = writeFile(tempDir, "mutable.bin", sampleData(64));
+        PrivateFileTransfer.PreparedFile prepared =
+                PrivateFileTransfer.preflightOutbound(file, MAX);
+
+        Files.write(file, sampleData(63));
+        assertThatThrownBy(() -> PrivateFileTransfer.verifyUnchanged(prepared))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("changed");
+
+        PrivateFileTransfer.PreparedFile changed =
+                PrivateFileTransfer.preflightOutbound(file, MAX);
+        AtomicInteger chunks = new AtomicInteger();
+        assertThatThrownBy(() -> PrivateFileTransfer.forEachChunk(changed, 16, (chunk, seq, len) -> {
+            chunks.incrementAndGet();
+            if (seq == 0) {
+                Files.write(file, sampleData(62));
+            }
+        })).isInstanceOf(IOException.class)
+                .hasMessageContaining("changed");
+        assertThat(chunks.get()).isGreaterThan(0);
+    }
+
     // ---------------- Filename safety ----------------
 
     @Test
@@ -159,7 +215,7 @@ class PrivateFileTransferTest {
     @DisplayName("declared size over 25 MB is rejected")
     void reassembly_oversizeRejected() {
         assertThatThrownBy(() -> PrivateFileTransfer.Reassembler.begin(
-                tempDir.resolve("o"), "big.bin", MAX + 1, "0".repeat(64), MAX))
+                tempDir.resolve("o"), "big.bin", MAX + 1, "0".repeat(64), Long.MAX_VALUE))
                 .isInstanceOf(GeneralSecurityException.class);
     }
 

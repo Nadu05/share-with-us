@@ -4,14 +4,14 @@ import com.sharewithus.crypto.CryptoHelper;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.security.GeneralSecurityException;
-import java.security.MessageDigest;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.UUID;
@@ -30,6 +30,9 @@ import java.util.UUID;
  * are removed via {@link Reassembler#abort()} or on failure.</p>
  */
 public final class PrivateFileTransfer {
+
+    /** Hard private-file limit: 25 MiB. */
+    public static final long MAX_FILE_SIZE_BYTES = 25L * 1024 * 1024;
 
     /**
      * Internal plaintext chunk size. Chosen so the encrypted payload stays
@@ -52,6 +55,104 @@ public final class PrivateFileTransfer {
     }
 
     /**
+     * Locally measured file metadata for an outbound transfer. The snapshot
+     * includes filesystem attributes so a caller cannot substitute stale
+     * size/hash metadata after selection.
+     */
+    public static final class PreparedFile {
+        private final Path source;
+        private final String fileName;
+        private final long sizeBytes;
+        private final String sha256Hex;
+        private final FileTime lastModifiedTime;
+        private final Object fileKey;
+
+        private PreparedFile(Path source, String fileName, long sizeBytes, String sha256Hex,
+                             FileTime lastModifiedTime, Object fileKey) {
+            this.source = source;
+            this.fileName = fileName;
+            this.sizeBytes = sizeBytes;
+            this.sha256Hex = sha256Hex;
+            this.lastModifiedTime = lastModifiedTime;
+            this.fileKey = fileKey;
+        }
+
+        public Path source() {
+            return source;
+        }
+
+        public String fileName() {
+            return fileName;
+        }
+
+        public long sizeBytes() {
+            return sizeBytes;
+        }
+
+        public String sha256Hex() {
+            return sha256Hex;
+        }
+
+        public FileTime lastModifiedTime() {
+            return lastModifiedTime;
+        }
+
+        public Object fileKey() {
+            return fileKey;
+        }
+    }
+
+    /**
+     * Validates and hashes a source file without trusting caller-supplied
+     * metadata. Empty files are valid and use the SHA-256 of the empty input.
+     */
+    public static PreparedFile preflightOutbound(Path file, long maxFileSizeBytes)
+            throws IOException, GeneralSecurityException {
+        Objects.requireNonNull(file, "File must not be null");
+        if (maxFileSizeBytes < 0) {
+            throw new IllegalArgumentException("maxFileSizeBytes must not be negative");
+        }
+        long effectiveLimit = Math.min(maxFileSizeBytes, MAX_FILE_SIZE_BYTES);
+
+        Path source = file.toAbsolutePath().normalize();
+        BasicFileAttributes before = readRegularFileAttributes(source);
+        if (before.size() > effectiveLimit) {
+            throw new GeneralSecurityException("File size " + before.size()
+                    + " exceeds configured limit of " + effectiveLimit + " bytes");
+        }
+        Path basename = source.getFileName();
+        String safeName = basename == null ? null : sanitizeFileName(basename.toString());
+        if (safeName == null) {
+            throw new GeneralSecurityException("Source file has no safe filename");
+        }
+
+        String sha256 = sha256Hex(source);
+        BasicFileAttributes after = readRegularFileAttributes(source);
+        if (!sameSnapshot(before, after)) {
+            throw new IOException("Source file changed during outbound preflight");
+        }
+        return new PreparedFile(source, safeName, before.size(), sha256,
+                before.lastModifiedTime(), before.fileKey());
+    }
+
+    /** Rechecks filesystem identity and digest immediately before transmission. */
+    public static void verifyUnchanged(PreparedFile prepared)
+            throws IOException, GeneralSecurityException {
+        Objects.requireNonNull(prepared, "PreparedFile must not be null");
+        BasicFileAttributes before = readRegularFileAttributes(prepared.source());
+        if (!matches(prepared, before)) {
+            throw new IOException("Source file changed after outbound preflight");
+        }
+        String currentSha256 = sha256Hex(prepared.source());
+        BasicFileAttributes after = readRegularFileAttributes(prepared.source());
+        if (!sameSnapshot(before, after)
+                || !matches(prepared, after)
+                || !prepared.sha256Hex().equalsIgnoreCase(currentSha256)) {
+            throw new IOException("Source file changed after outbound preflight");
+        }
+    }
+
+    /**
      * Streams {@code file} and invokes {@code consumer} once per plaintext
      * chunk. Memory usage is bounded by one chunk.
      */
@@ -71,6 +172,91 @@ public final class PrivateFileTransfer {
                 consumer.accept(chunk, sequence++, read);
             }
         }
+    }
+
+    /**
+     * Streams a preflighted source while recomputing its digest. If its bytes
+     * or filesystem snapshot change during transmission, the caller receives
+     * an error and must fail the transfer rather than report success.
+     */
+    public static void forEachChunk(PreparedFile prepared, int chunkSize,
+                                    ChunkConsumer consumer)
+            throws IOException, GeneralSecurityException {
+        Objects.requireNonNull(prepared, "PreparedFile must not be null");
+        Objects.requireNonNull(consumer, "Consumer must not be null");
+        if (chunkSize <= 0) {
+            throw new IllegalArgumentException("chunkSize must be positive");
+        }
+        BasicFileAttributes before = readRegularFileAttributes(prepared.source());
+        if (!matches(prepared, before)) {
+            throw new IOException("Source file changed after outbound preflight");
+        }
+
+        java.security.MessageDigest digest = newSha256Digest();
+        byte[] buffer = new byte[chunkSize];
+        int sequence = 0;
+        long totalBytes = 0;
+        try (InputStream in = Files.newInputStream(prepared.source())) {
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                digest.update(buffer, 0, read);
+                totalBytes += read;
+                byte[] chunk = (read == chunkSize)
+                        ? buffer.clone() : java.util.Arrays.copyOf(buffer, read);
+                consumer.accept(chunk, sequence++, read);
+            }
+        }
+
+        BasicFileAttributes after = readRegularFileAttributes(prepared.source());
+        if (!sameSnapshot(before, after)
+                || !matches(prepared, after)
+                || totalBytes != prepared.sizeBytes()
+                || !prepared.sha256Hex().equalsIgnoreCase(toHex(digest.digest()))) {
+            throw new IOException("Source file changed during outbound transmission");
+        }
+    }
+
+    private static BasicFileAttributes readRegularFileAttributes(Path file) throws IOException {
+        BasicFileAttributes attributes = Files.readAttributes(
+                file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (!attributes.isRegularFile() || !Files.isReadable(file)) {
+            throw new IOException("Source is not a readable regular file: " + file);
+        }
+        return attributes;
+    }
+
+    private static boolean matches(PreparedFile prepared, BasicFileAttributes attributes) {
+        return attributes.size() == prepared.sizeBytes()
+                && attributes.lastModifiedTime().equals(prepared.lastModifiedTime())
+                && (prepared.fileKey() == null || attributes.fileKey() == null
+                || prepared.fileKey().equals(attributes.fileKey()));
+    }
+
+    private static boolean sameSnapshot(BasicFileAttributes first, BasicFileAttributes second) {
+        return first.size() == second.size()
+                && first.lastModifiedTime().equals(second.lastModifiedTime())
+                && (first.fileKey() == null || second.fileKey() == null
+                || first.fileKey().equals(second.fileKey()));
+    }
+
+    private static String sha256Hex(Path file) throws IOException {
+        CryptoHelper helper = new CryptoHelper();
+        try (InputStream in = Files.newInputStream(file)) {
+            return helper.computeSha256(in);
+        }
+    }
+
+    private static java.security.MessageDigest newSha256Digest()
+            throws GeneralSecurityException {
+        return java.security.MessageDigest.getInstance("SHA-256");
+    }
+
+    private static String toHex(byte[] bytes) {
+        StringBuilder result = new StringBuilder(bytes.length * 2);
+        for (byte value : bytes) {
+            result.append(String.format(Locale.ROOT, "%02x", value & 0xff));
+        }
+        return result.toString();
     }
 
     // ------------------------------------------------------------------
@@ -147,9 +333,13 @@ public final class PrivateFileTransfer {
             }
             // Zero-byte files are valid: an empty payload has a well-defined
             // SHA-256 (e3b0c442...) and completes with no DATA_CHUNK frames.
-            if (declaredSize < 0 || declaredSize > maxFileSizeBytes) {
+            if (maxFileSizeBytes < 0) {
+                throw new IllegalArgumentException("maxFileSizeBytes must not be negative");
+            }
+            long effectiveLimit = Math.min(maxFileSizeBytes, MAX_FILE_SIZE_BYTES);
+            if (declaredSize < 0 || declaredSize > effectiveLimit) {
                 throw new GeneralSecurityException("Declared file size " + declaredSize
-                        + " outside allowed range (0.." + maxFileSizeBytes + ")");
+                        + " outside allowed range (0.." + effectiveLimit + ")");
             }
             if (sha256Hex == null || sha256Hex.length() != 64) {
                 throw new GeneralSecurityException("SHA-256 must be 64 hex characters");

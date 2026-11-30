@@ -61,23 +61,22 @@ import java.util.concurrent.locks.ReentrantLock;
  * including authentication tags). Payload decryption is not implemented, so
  * these counts must not be interpreted as plaintext sizes.</p>
  *
- * <p><b>Explicitly NOT implemented (pending team-leader confirmation):</b>
- * session-key generation/wrapping/exchange, PEER_LOOKUP (Member 2), certificate
- * trust policy, and application-level inbound file receive coordination.
- * The existing completion API can hand a verified, published file to the
- * controller, but is not called automatically until both peer identity and
- * session-key establishment have approved contracts. No raw key material is
- * ever placed in {@code encryptedSessionKey} by this class.</p>
+ * <p><b>Fail-closed production boundary:</b> the public payload send, decrypt,
+ * accept, and completion methods reject calls until a verified peer identity
+ * and established session-key contract exist. Raw socket/frame helpers and
+ * explicitly unverified primitives are package-scoped; application listeners
+ * receive status summaries rather than raw frames or ciphertext. No current
+ * production coordinator invokes these primitives.</p>
+ *
+ * <p>Session-key exchange, certificate trust/identity mapping, the approved
+ * private frame protocol, and Member 2's concrete lookup gateway remain
+ * unavailable. No raw key material is placed in {@code encryptedSessionKey}
+ * by this service.</p>
  */
 public class PrivateChatService {
 
-    /**
-     * Callbacks for connection and transfer events. All methods are optional;
-     * default implementations do nothing. Invoked on peer worker threads
-     * (inbound), outbound reader threads, or the caller of send methods —
-     * never while holding internal locks.
-     */
-    public interface Listener {
+    /** Package-scoped raw protocol callbacks used by transport tests only. */
+    interface Listener {
         default void onConnectionOpened(SSLSocket socket) { }
         default void onConnectionClosed(SSLSocket socket) { }
         default void onTransferInit(SSLSocket socket, PrivateFrame frame) { }
@@ -104,6 +103,26 @@ public class PrivateChatService {
         /** Reason strings never contain payloads, keys, or other secrets. */
         default void onProtocolError(SSLSocket socket, String reason) { }
     }
+
+    /** Application-facing events expose status only, never raw private frames or ciphertext. */
+    public interface StatusListener {
+        default void onConnectionOpened(SSLSocket socket) { }
+        default void onConnectionClosed(SSLSocket socket) { }
+        default void onTransferInit(SSLSocket socket, TransferSummary summary) { }
+        default void onDataChunk(SSLSocket socket, int sequenceNumber) { }
+        default void onTransferAck(SSLSocket socket, PrivateFrame.AckStatus status) { }
+        default void onTransferComplete(SSLSocket socket,
+                                        PrivateFrame.TransferType type,
+                                        long encryptedBytes) { }
+        default void onPrivateFileReceived(SSLSocket socket, ReceivedFileSummary summary) { }
+        default void onProtocolError(SSLSocket socket, String reason) { }
+    }
+
+    public record TransferSummary(PrivateFrame.TransferType type, long declaredSizeBytes,
+                                  String fileName) { }
+
+    public record ReceivedFileSummary(Path publishedPath, String fileName,
+                                     String sha256Hex, String transferId) { }
 
     /** Per-socket connection state. One active transfer at a time. */
     private static final class ConnectionState {
@@ -140,11 +159,14 @@ public class PrivateChatService {
     private final Set<Thread> readerThreads = ConcurrentHashMap.newKeySet();
     private volatile boolean running = false;
     private volatile Listener listener;
+    private volatile StatusListener statusListener;
 
     public PrivateChatService(PrivateTlsPeer peer, AppProperties appProperties) {
         this.peer = Objects.requireNonNull(peer, "PrivateTlsPeer must not be null");
         this.appProperties = Objects.requireNonNull(appProperties, "AppProperties must not be null");
-        this.maxFileSizeBytes = appProperties.getFiles().getMaxSizeBytes();
+        this.maxFileSizeBytes = Math.min(
+                PrivateFileTransfer.MAX_FILE_SIZE_BYTES,
+                appProperties.getFiles().getMaxSizeBytes());
     }
 
     /** Configured idle timeout (ms) applied while a transfer is active; 0 disables. */
@@ -170,8 +192,12 @@ public class PrivateChatService {
         }
     }
 
-    public synchronized void setListener(Listener listener) {
+    synchronized void setListener(Listener listener) {
         this.listener = listener;
+    }
+
+    public synchronized void setStatusListener(StatusListener listener) {
+        this.statusListener = listener;
     }
 
     /**
@@ -180,9 +206,17 @@ public class PrivateChatService {
      * newer controller's listener. The service itself keeps running —
      * listener removal does not stop sockets or the TLS listener.
      */
-    public synchronized boolean removeListener(Listener listener) {
+    synchronized boolean removeListener(Listener listener) {
         if (this.listener == listener) {
             this.listener = null;
+            return true;
+        }
+        return false;
+    }
+
+    public synchronized boolean removeStatusListener(StatusListener listener) {
+        if (this.statusListener == listener) {
+            this.statusListener = null;
             return true;
         }
         return false;
@@ -197,7 +231,7 @@ public class PrivateChatService {
      * than silently discarded. If the peer fails to start, the stopped state
      * is restored.</p>
      */
-    public synchronized void start() throws IOException {
+    synchronized void start() throws IOException {
         if (running) {
             return;
         }
@@ -286,7 +320,7 @@ public class PrivateChatService {
      *         {@link #sendFrame(SSLSocket, PrivateFrame)} so writes stay serialized
      *         and transfer state stays consistent.
      */
-    public SSLSocket connectToPeer(String host, int port) throws IOException {
+    SSLSocket connectToPeer(String host, int port) throws IOException {
         if (!running) {
             throw new IllegalStateException("PrivateChatService is not running");
         }
@@ -308,10 +342,7 @@ public class PrivateChatService {
             reader.start();
         }
 
-        Listener l = listener;
-        if (l != null) {
-            l.onConnectionOpened(socket);
-        }
+        notifyConnectionOpened(socket);
         return socket;
     }
 
@@ -340,7 +371,7 @@ public class PrivateChatService {
      * reader threads never acquire {@code writeLock}, so no deadlock cycle
      * exists.</p>
      */
-    public void sendFrame(SSLSocket socket, PrivateFrame frame) throws IOException {
+    void sendFrame(SSLSocket socket, PrivateFrame frame) throws IOException {
         ConnectionState state = requireState(socket);
         Objects.requireNonNull(frame, "PrivateFrame must not be null");
 
@@ -392,7 +423,7 @@ public class PrivateChatService {
      * byte count is reported via {@link Listener#onTransferComplete} exactly
      * once, outside all locks.
      */
-    public void sendTransferAck(SSLSocket socket, PrivateFrame.AckStatus status, String message)
+    void sendTransferAck(SSLSocket socket, PrivateFrame.AckStatus status, String message)
             throws IOException {
         ConnectionState state = requireState(socket);
         sendAckFrame(state, PrivateFrame.ack(status, message));
@@ -409,23 +440,22 @@ public class PrivateChatService {
      * unresolved team decision, so callers must supply an already-established
      * {@link PrivateTransferSession}.</p>
      */
-    public void sendEncryptedChunk(SSLSocket socket, PrivateTransferSession session,
-                                   int sequenceNumber, byte[] plaintextChunk)
+    void sendEncryptedChunk(SSLSocket socket, PrivateTransferSession session,
+                            int sequenceNumber, byte[] plaintextChunk)
             throws IOException, GeneralSecurityException {
         Objects.requireNonNull(session, "PrivateTransferSession must not be null");
         PrivateTransferSession.EncryptedPayload encrypted = session.encryptChunk(plaintextChunk);
         sendFrame(socket, PrivateFrame.chunk(sequenceNumber, encrypted.iv(), encrypted.ciphertext()));
     }
 
-    /**
-     * Decrypts and authenticates an inbound {@code DATA_CHUNK} frame's payload
-     * using the caller-supplied session key. Returns plaintext only after the
-     * GCM tag verifies; tampered ciphertext or a wrong key throw
-     * {@link GeneralSecurityException} and no plaintext is exposed. The caller
-     * must establish peer authorization and the session key first; TLS alone
-     * is not authorization.
-     */
+    /** Public decryption is denied until a verified peer session exists. */
     public byte[] decryptChunk(PrivateFrame frame, PrivateTransferSession session)
+            throws GeneralSecurityException {
+        throw payloadTransferUnavailable();
+    }
+
+    /** Low-level primitive; not an authorized application receive path. */
+    byte[] decryptChunkUnverified(PrivateFrame frame, PrivateTransferSession session)
             throws GeneralSecurityException {
         Objects.requireNonNull(frame, "frame must not be null");
         Objects.requireNonNull(session, "PrivateTransferSession must not be null");
@@ -435,54 +465,80 @@ public class PrivateChatService {
         return session.decryptChunk(frame.getIv(), frame.getEncryptedPayload());
     }
 
-    /**
-     * Sends a whole file as an encrypted private transfer: the caller-built
-     * {@code TRANSFER_INIT} frame first (wire-format decisions stay with the
-     * caller), then every plaintext chunk from {@link PrivateFileTransfer}
-     * encrypted via {@link #sendEncryptedChunk}. Chunk sequence numbers are
-     * assigned in file order; the existing per-socket write serialization and
-     * outbound transfer-state rules apply unchanged.
-     */
+    /** Public file sending is denied until peer identity and key exchange exist. */
     public void sendEncryptedFile(SSLSocket socket, PrivateTransferSession session,
                                   PrivateFrame initFrame, Path file)
             throws IOException, GeneralSecurityException {
+        throw payloadTransferUnavailable();
+    }
+
+    /** Package-scoped transport primitive; preflights and rechecks source metadata. */
+    void sendEncryptedFileUnverified(SSLSocket socket, PrivateTransferSession session,
+                                     PrivateFrame initFrame, Path file)
+            throws IOException, GeneralSecurityException {
+        Objects.requireNonNull(session, "PrivateTransferSession must not be null");
         Objects.requireNonNull(initFrame, "initFrame must not be null");
         Objects.requireNonNull(file, "file must not be null");
         if (initFrame.getType() != PrivateFrame.Type.TRANSFER_INIT) {
             throw new IllegalArgumentException("initFrame must be TRANSFER_INIT");
         }
+        if (initFrame.getTransferType() != PrivateFrame.TransferType.FILE) {
+            throw new IllegalArgumentException("initFrame must describe a FILE transfer");
+        }
+        PrivateFileTransfer.PreparedFile prepared =
+                PrivateFileTransfer.preflightOutbound(file, maxFileSizeBytes);
+        if (!prepared.fileName().equals(initFrame.getFileName())
+                || prepared.sizeBytes() != initFrame.getFileSizeBytes()
+                || initFrame.getSha256Hex() == null
+                || !prepared.sha256Hex().equalsIgnoreCase(initFrame.getSha256Hex())) {
+            throw new IllegalArgumentException(
+                    "TRANSFER_INIT metadata does not match the measured source file");
+        }
+        PrivateFileTransfer.verifyUnchanged(prepared);
         sendFrame(socket, initFrame);
-        PrivateFileTransfer.forEachChunk(file, PrivateFileTransfer.CHUNK_SIZE_BYTES,
-                (chunk, sequence, length) -> sendEncryptedChunk(socket, session, sequence, chunk));
+        try {
+            PrivateFileTransfer.forEachChunk(prepared, PrivateFileTransfer.CHUNK_SIZE_BYTES,
+                    (chunk, sequence, length) ->
+                            sendEncryptedChunk(socket, session, sequence, chunk));
+        } catch (IOException | GeneralSecurityException | RuntimeException e) {
+            ConnectionState state = connections.get(socket);
+            if (state != null) {
+                cleanupConnection(state);
+            }
+            throw e;
+        }
     }
 
-    /**
-     * Decrypts an inbound {@code DATA_CHUNK} and feeds the plaintext to the
-     * caller-managed {@link PrivateFileTransfer.Reassembler}, preserving the
-     * existing sequence/size/hash enforcement. The reassembler's lifecycle
-     * (created on TRANSFER_INIT, completed/aborted by the caller) is unchanged.
-     */
+    /** Public chunk acceptance is denied and cleans up any caller-owned temp file. */
     public void acceptEncryptedChunk(PrivateFrame frame, PrivateTransferSession session,
                                      PrivateFileTransfer.Reassembler reassembler)
             throws IOException, GeneralSecurityException {
+        if (reassembler != null) {
+            reassembler.abort();
+        }
+        throw payloadTransferUnavailable();
+    }
+
+    void acceptEncryptedChunkUnverified(PrivateFrame frame, PrivateTransferSession session,
+                                        PrivateFileTransfer.Reassembler reassembler)
+            throws IOException, GeneralSecurityException {
         Objects.requireNonNull(reassembler, "reassembler must not be null");
-        byte[] plaintext = decryptChunk(frame, session);
+        byte[] plaintext = decryptChunkUnverified(frame, session);
         reassembler.acceptChunk(frame.getSequenceNumber(), plaintext);
     }
 
-    /**
-     * Completes an inbound file transfer: verifies SHA-256 and publishes via
-     * {@link PrivateFileTransfer.Reassembler#complete()}, then sends the
-     * matching {@code TRANSFER_ACK} — {@code SUCCESS} only after verified
-     * publication; {@code FAILED_CHECKSUM} on digest mismatch;
-     * {@code FAILED_SECURITY} on other verification failures. On any failure
-     * the reassembler is aborted (temp file removed) and no success is
-     * reported. Returns the published path, or {@code null} on failure.
-     * The caller must only invoke this after peer authorization and session-key
-     * establishment; neither prerequisite is implemented by this service.
-     */
+    /** Public inbound completion is denied until peer authorization is implemented. */
     public Path completeInboundFile(SSLSocket socket,
                                     PrivateFileTransfer.Reassembler reassembler)
+            throws IOException {
+        if (reassembler != null) {
+            reassembler.abort();
+        }
+        throw payloadTransferUnavailable();
+    }
+
+    Path completeInboundFileUnverified(SSLSocket socket,
+                                       PrivateFileTransfer.Reassembler reassembler)
             throws IOException {
         Objects.requireNonNull(reassembler, "Reassembler must not be null");
         ConnectionState state = requireState(socket);
@@ -510,10 +566,7 @@ public class PrivateChatService {
 
         sendAckFrame(state, PrivateFrame.ack(
                 PrivateFrame.AckStatus.SUCCESS, "SHA-256 verified"), initFrame);
-        Listener l = listener;
-        if (l != null) {
-            l.onPrivateFileReceived(socket, initFrame, published, reassembler.transferId());
-        }
+        notifyPrivateFileReceived(socket, initFrame, published, reassembler.transferId());
         return published;
     }
 
@@ -550,36 +603,40 @@ public class PrivateChatService {
         }
     }
 
-    /**
-     * Sends one encrypted private text message: a {@code TRANSFER_INIT} frame
-     * of type {@code TEXT} followed by a single encrypted {@code DATA_CHUNK}
-     * carrying the AES-GCM ciphertext of the UTF-8 text. Uses the existing
-     * frame model — no new wire fields. {@code encryptedSessionKey} is the
-     * caller-supplied value required by the frame format (its semantics are
-     * an unresolved team decision).
-     */
+    /** Public text sending is denied until peer identity and key exchange exist. */
     public void sendEncryptedText(SSLSocket socket, PrivateTransferSession session,
                                   String senderId, String text, byte[] encryptedSessionKey)
             throws IOException, GeneralSecurityException {
+        throw payloadTransferUnavailable();
+    }
+
+    void sendEncryptedTextUnverified(SSLSocket socket, PrivateTransferSession session,
+                                     String senderId, String text, byte[] encryptedSessionKey)
+            throws IOException, GeneralSecurityException {
+        Objects.requireNonNull(session, "PrivateTransferSession must not be null");
+        Objects.requireNonNull(senderId, "senderId must not be null");
+        Objects.requireNonNull(encryptedSessionKey, "encryptedSessionKey must not be null");
+        if (senderId.isBlank()) {
+            throw new IllegalArgumentException("senderId must not be blank");
+        }
         Objects.requireNonNull(text, "text must not be null");
         byte[] plaintext = text.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        // sha256Hex is meaningless for TEXT but the codec requires a valid
-        // 64-char hex field; all-zero placeholder matches test convention.
+        String sha256 = new com.sharewithus.crypto.CryptoHelper().computeSha256(plaintext);
         PrivateFrame init = PrivateFrame.init(PrivateFrame.TransferType.TEXT, senderId,
-                null, plaintext.length, "0".repeat(64), encryptedSessionKey);
+                null, plaintext.length, sha256, encryptedSessionKey);
         sendFrame(socket, init);
         sendEncryptedChunk(socket, session, 0, plaintext);
     }
 
-    /**
-     * Decrypts an inbound {@code DATA_CHUNK} belonging to a TEXT transfer
-     * and returns the plaintext string. GCM authentication is verified before
-     * plaintext is released; tampering or a wrong key throws
-     * {@link GeneralSecurityException}.
-     */
+    /** Public text decryption is denied until peer identity is verified. */
     public String decryptTextChunk(PrivateFrame frame, PrivateTransferSession session)
             throws GeneralSecurityException {
-        byte[] plaintext = decryptChunk(frame, session);
+        throw payloadTransferUnavailable();
+    }
+
+    String decryptTextChunkUnverified(PrivateFrame frame, PrivateTransferSession session)
+            throws GeneralSecurityException {
+        byte[] plaintext = decryptChunkUnverified(frame, session);
         return new String(plaintext, java.nio.charset.StandardCharsets.UTF_8);
     }
 
@@ -619,9 +676,8 @@ public class PrivateChatService {
             state.writeLock.unlock();
         }
 
-        Listener l = listener;
-        if (l != null && completed != null) {
-            l.onTransferComplete(state.socket, completed, totalCipherBytes);
+        if (completed != null) {
+            notifyTransferComplete(state.socket, completed, totalCipherBytes);
         }
     }
 
@@ -679,10 +735,7 @@ public class PrivateChatService {
         }
         disarmTransferTimeout(state.socket);
         closeQuietly(state.socket);
-        Listener l = listener;
-        if (l != null) {
-            l.onConnectionClosed(state.socket);
-        }
+        notifyConnectionClosed(state.socket);
     }
 
     private void onInboundConnectionOpened(SSLSocket socket) {
@@ -694,10 +747,7 @@ public class PrivateChatService {
         if (connections.putIfAbsent(socket, state) != null) {
             return;
         }
-        Listener l = listener;
-        if (l != null) {
-            l.onConnectionOpened(socket);
-        }
+        notifyConnectionOpened(socket);
     }
 
     private void onInboundConnectionClosed(SSLSocket socket) {
@@ -742,10 +792,7 @@ public class PrivateChatService {
             return;
         }
         armTransferTimeout(state.socket);
-        Listener l = listener;
-        if (l != null) {
-            l.onTransferInit(state.socket, frame);
-        }
+        notifyTransferInit(state.socket, frame);
     }
 
     private void handleDataChunk(ConnectionState state, PrivateFrame frame) {
@@ -765,10 +812,7 @@ public class PrivateChatService {
             protocolError(state, error);
             return;
         }
-        Listener l = listener;
-        if (l != null) {
-            l.onDataChunk(state.socket, frame);
-        }
+        notifyDataChunk(state.socket, frame);
     }
 
     private void handleTransferAck(ConnectionState state, PrivateFrame frame) {
@@ -787,13 +831,10 @@ public class PrivateChatService {
                 disarmTransferTimeout(state.socket);
             }
         }
-        Listener l = listener;
-        if (l != null) {
-            if (completed != null) {
-                l.onTransferComplete(state.socket, completed, totalCipherBytes);
-            }
-            l.onTransferAck(state.socket, frame);
+        if (completed != null) {
+            notifyTransferComplete(state.socket, completed, totalCipherBytes);
         }
+        notifyTransferAck(state.socket, frame);
     }
 
     // ------------------------------------------------------------------
@@ -849,13 +890,111 @@ public class PrivateChatService {
      */
     private void protocolError(ConnectionState state, String reason) {
         try {
-            Listener l = listener;
-            if (l != null) {
-                l.onProtocolError(state.socket, reason);
-            }
+            notifyProtocolError(state.socket, reason);
         } finally {
             cleanupConnection(state);
         }
+    }
+
+    private void notifyConnectionOpened(SSLSocket socket) {
+        Listener internal = listener;
+        if (internal != null) {
+            internal.onConnectionOpened(socket);
+        }
+        StatusListener status = statusListener;
+        if (status != null) {
+            status.onConnectionOpened(socket);
+        }
+    }
+
+    private void notifyConnectionClosed(SSLSocket socket) {
+        Listener internal = listener;
+        if (internal != null) {
+            internal.onConnectionClosed(socket);
+        }
+        StatusListener status = statusListener;
+        if (status != null) {
+            status.onConnectionClosed(socket);
+        }
+    }
+
+    private void notifyTransferInit(SSLSocket socket, PrivateFrame frame) {
+        Listener internal = listener;
+        if (internal != null) {
+            internal.onTransferInit(socket, frame);
+        }
+        StatusListener status = statusListener;
+        if (status != null) {
+            status.onTransferInit(socket, new TransferSummary(
+                    frame.getTransferType(),
+                    frame.getFileSizeBytes(),
+                    PrivateFileTransfer.sanitizeFileName(frame.getFileName())));
+        }
+    }
+
+    private void notifyDataChunk(SSLSocket socket, PrivateFrame frame) {
+        Listener internal = listener;
+        if (internal != null) {
+            internal.onDataChunk(socket, frame);
+        }
+        StatusListener status = statusListener;
+        if (status != null) {
+            status.onDataChunk(socket, frame.getSequenceNumber());
+        }
+    }
+
+    private void notifyTransferAck(SSLSocket socket, PrivateFrame frame) {
+        Listener internal = listener;
+        if (internal != null) {
+            internal.onTransferAck(socket, frame);
+        }
+        StatusListener status = statusListener;
+        if (status != null) {
+            status.onTransferAck(socket, frame.getStatus());
+        }
+    }
+
+    private void notifyTransferComplete(SSLSocket socket, PrivateFrame initFrame, long byteCount) {
+        Listener internal = listener;
+        if (internal != null) {
+            internal.onTransferComplete(socket, initFrame, byteCount);
+        }
+        StatusListener status = statusListener;
+        if (status != null) {
+            status.onTransferComplete(socket, initFrame.getTransferType(), byteCount);
+        }
+    }
+
+    private void notifyPrivateFileReceived(SSLSocket socket, PrivateFrame initFrame,
+                                           Path published, String transferId) {
+        Listener internal = listener;
+        if (internal != null) {
+            internal.onPrivateFileReceived(socket, initFrame, published, transferId);
+        }
+        StatusListener status = statusListener;
+        if (status != null) {
+            status.onPrivateFileReceived(socket, new ReceivedFileSummary(
+                    published,
+                    PrivateFileTransfer.sanitizeFileName(initFrame.getFileName()),
+                    initFrame.getSha256Hex(),
+                    transferId));
+        }
+    }
+
+    private void notifyProtocolError(SSLSocket socket, String reason) {
+        Listener internal = listener;
+        if (internal != null) {
+            internal.onProtocolError(socket, reason);
+        }
+        StatusListener status = statusListener;
+        if (status != null) {
+            status.onProtocolError(socket, reason);
+        }
+    }
+
+    private static SecurityException payloadTransferUnavailable() {
+        return new SecurityException("Private payload operations are disabled until "
+                + "peer identity verification and session-key exchange are implemented");
     }
 
     private ConnectionState requireState(SSLSocket socket) {

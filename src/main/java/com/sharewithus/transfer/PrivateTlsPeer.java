@@ -53,7 +53,7 @@ public class PrivateTlsPeer {
     private static final int HANDSHAKE_TIMEOUT_MS = 10_000;
 
     @FunctionalInterface
-    public interface FrameHandler {
+    interface FrameHandler {
         void handleFrame(PrivateFrame frame, SSLSocket socket) throws IOException;
     }
 
@@ -61,7 +61,7 @@ public class PrivateTlsPeer {
      * Lifecycle callbacks for accepted TLS sockets. A completed TLS handshake
      * does not establish a verified peer identity.
      */
-    public interface ConnectionListener {
+    interface ConnectionListener {
         default void onConnectionOpened(SSLSocket socket) { }
         default void onConnectionClosed(SSLSocket socket) { }
     }
@@ -120,18 +120,18 @@ public class PrivateTlsPeer {
     /**
      * Registers a callback handler for incoming frames received on this peer's listener.
      */
-    public void setFrameHandler(FrameHandler frameHandler) {
+    void setFrameHandler(FrameHandler frameHandler) {
         this.frameHandler = frameHandler;
     }
 
-    public void setConnectionListener(ConnectionListener connectionListener) {
+    void setConnectionListener(ConnectionListener connectionListener) {
         this.connectionListener = connectionListener;
     }
 
     /**
      * Starts the SSLServerSocket listener on a background thread.
      */
-    public synchronized void start() throws IOException {
+    synchronized void start() throws IOException {
         if (running) {
             return;
         }
@@ -327,7 +327,7 @@ public class PrivateTlsPeer {
      * @return a handshaked {@link SSLSocket}
      * @throws IOException if connection or TLS handshake fails
      */
-    public SSLSocket connect(String host, int port) throws IOException {
+    SSLSocket connect(String host, int port) throws IOException {
         SSLSocket socket = null;
 
         try {
@@ -357,7 +357,7 @@ public class PrivateTlsPeer {
     /**
      * Encodes and transmits a PrivateFrame over an open SSLSocket.
      */
-    public void sendFrame(SSLSocket socket, PrivateFrame frame) throws IOException {
+    void sendFrame(SSLSocket socket, PrivateFrame frame) throws IOException {
         codec.encode(frame, socket.getOutputStream());
         socket.getOutputStream().flush();
     }
@@ -365,7 +365,7 @@ public class PrivateTlsPeer {
     /**
      * Reads a PrivateFrame from an open SSLSocket.
      */
-    public PrivateFrame receiveFrame(SSLSocket socket) throws IOException {
+    PrivateFrame receiveFrame(SSLSocket socket) throws IOException {
         return codec.decode(socket.getInputStream());
     }
 
