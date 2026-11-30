@@ -1,0 +1,167 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<?import javafx.geometry.Insets?>
+<?import javafx.scene.control.Button?>
+<?import javafx.scene.control.Label?>
+<?import javafx.scene.control.ScrollPane?>
+<?import javafx.scene.control.TextField?>
+<?import javafx.scene.layout.FlowPane?>
+<?import javafx.scene.layout.HBox?>
+<?import javafx.scene.layout.Region?>
+<?import javafx.scene.layout.StackPane?>
+<?import javafx.scene.layout.VBox?>
+
+<VBox fx:id="rootPane"
+      xmlns="http://javafx.com/javafx/21"
+      xmlns:fx="http://javafx.com/fxml/1"
+      fx:controller="com.sharewithus.ui.DiscoveryController"
+      stylesheets="@../styles/discovery.css"
+      styleClass="discovery-root"
+      spacing="16">
+
+    <padding>
+        <Insets top="20" right="24" bottom="18" left="24"/>
+    </padding>
+
+    <!-- Section Header + Member 2 Action Hooks -->
+    <HBox alignment="CENTER_LEFT" spacing="12">
+        <VBox spacing="3">
+            <Label text="Available rooms" styleClass="heading-lg"/>
+            <Label text="Rooms are discovered automatically on your Wi-Fi / LAN." styleClass="text-muted"/>
+        </VBox>
+        <Region HBox.hgrow="ALWAYS"/>
+        <Button fx:id="joinWithCodeButton"
+                text="Join with code"
+                styleClass="btn-secondary"
+                onAction="#onJoinWithCode"/>
+        <Button fx:id="createRoomButton"
+                text="+ Create room"
+                styleClass="btn-primary"
+                onAction="#onCreateRoom"/>
+    </HBox>
+
+    <!-- Search & Filter Toolbar -->
+    <HBox alignment="CENTER_LEFT" spacing="10">
+        <TextField fx:id="searchField"
+                   promptText="Search rooms by name or host..."
+                   styleClass="input-field"
+                   HBox.hgrow="ALWAYS"/>
+        <Button fx:id="allRoomsFilterButton"
+                text="All rooms · 0"
+                styleClass="filter-pill-active"
+                onAction="#onFilterAll"/>
+        <Button fx:id="onlineOnlyFilterButton"
+                text="Online only"
+                styleClass="filter-pill"
+                onAction="#onFilterOnlineOnly"/>
+        <Label fx:id="autoRefreshLabel"
+               text="Auto-refresh · 2s"
+               styleClass="text-meta"/>
+    </HBox>
+
+    <!-- Summary Metric Cards -->
+    <HBox spacing="14">
+        <VBox styleClass="stat-card" spacing="4" HBox.hgrow="ALWAYS">
+            <Label fx:id="roomsFoundCountLabel" text="00" styleClass="stat-value"/>
+            <Label text="Rooms found" styleClass="text-muted"/>
+        </VBox>
+        <VBox styleClass="stat-card" spacing="4" HBox.hgrow="ALWAYS">
+            <Label fx:id="peopleOnlineCountLabel" text="00" styleClass="stat-value"/>
+            <Label text="People online" styleClass="text-muted"/>
+        </VBox>
+        <VBox styleClass="stat-card" spacing="4" HBox.hgrow="ALWAYS">
+            <Label fx:id="activeRoomsCountLabel" text="00" styleClass="stat-value"/>
+            <Label text="Your active rooms" styleClass="text-muted"/>
+        </VBox>
+    </HBox>
+
+    <!-- Optional Action Feedback Banner -->
+    <Label fx:id="actionFeedbackLabel"
+           styleClass="info-banner-online"
+           visible="false"
+           managed="false"
+           maxWidth="Infinity"
+           wrapText="true"/>
+
+    <!-- Main 2-Column Body: Help/Network Info + Live Room Grid -->
+    <HBox spacing="16" VBox.vgrow="ALWAYS">
+        <!-- Left Helper & Network Details Card -->
+        <VBox styleClass="surface-panel" spacing="14" prefWidth="255" minWidth="235" maxWidth="270">
+            <padding>
+                <Insets top="18" right="18" bottom="18" left="18"/>
+            </padding>
+
+            <VBox spacing="4">
+                <Label text="Can't find a room?" styleClass="heading-md"/>
+                <Label text="Make sure everyone is connected to the same Wi-Fi network."
+                       styleClass="text-muted"
+                       wrapText="true"/>
+            </VBox>
+
+            <VBox spacing="6">
+                <Label text="Join by invite code" styleClass="heading-md"/>
+                <Label text="Ask the room host for their unique invite code, then select &quot;Join with code&quot;."
+                       styleClass="text-muted"
+                       wrapText="true"/>
+                <Label text="STUDY-7K2P" styleClass="invite-code-box" maxWidth="Infinity"/>
+            </VBox>
+
+            <VBox spacing="5">
+                <Label text="Network details" styleClass="heading-md"/>
+                <Label fx:id="networkPortLabel" text="Discovery · UDP 5002" styleClass="text-meta mono-text"/>
+                <Label fx:id="networkHeartbeatLabel" text="Heartbeat · Every 2 seconds" styleClass="text-meta"/>
+                <Label fx:id="networkTimeoutLabel" text="Offline timeout · 8 seconds" styleClass="text-meta"/>
+            </VBox>
+
+            <VBox spacing="8" VBox.vgrow="ALWAYS">
+                <Label text="People online on LAN" styleClass="heading-md"/>
+                <VBox fx:id="onlinePeersBox" spacing="6"/>
+                <Label fx:id="noPeersLabel"
+                       text="No other peers detected yet."
+                       styleClass="text-meta"
+                       wrapText="true"/>
+            </VBox>
+        </VBox>
+
+        <!-- Right Live Discovered Room Cards Grid -->
+        <ScrollPane fitToWidth="true"
+                    hbarPolicy="NEVER"
+                    styleClass="discovery-scroll"
+                    HBox.hgrow="ALWAYS">
+            <content>
+                <StackPane alignment="TOP_LEFT">
+                    <FlowPane fx:id="roomsGridPane"
+                              hgap="14"
+                              vgap="14"
+                              prefWrapLength="620"/>
+
+                    <VBox fx:id="emptyStatePane"
+                          alignment="CENTER"
+                          spacing="8"
+                          styleClass="surface-panel"
+                          maxWidth="Infinity"
+                          prefHeight="210">
+                        <padding>
+                            <Insets top="24" right="24" bottom="24" left="24"/>
+                        </padding>
+                        <Label fx:id="emptyStateTitleLabel"
+                               text="Scanning Wi-Fi / LAN for rooms..."
+                               styleClass="heading-md"/>
+                        <Label fx:id="emptyStateSubtitleLabel"
+                               text="Rooms broadcast every 2 seconds on UDP 5002. Start a room or wait for peers on your network."
+                               styleClass="text-muted"
+                               wrapText="true"/>
+                    </VBox>
+                </StackPane>
+            </content>
+        </ScrollPane>
+    </HBox>
+
+    <!-- Bottom Live Network Status Bar -->
+    <HBox alignment="CENTER_LEFT" spacing="10">
+        <Label fx:id="networkStatusBadge" text="● NETWORK ACTIVE" styleClass="pill-online"/>
+        <Label fx:id="lastScanLabel"
+               text="Rooms refresh automatically · Listening for UDP beacons"
+               styleClass="text-meta"/>
+    </HBox>
+</VBox>

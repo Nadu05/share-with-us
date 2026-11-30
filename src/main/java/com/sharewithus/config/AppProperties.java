@@ -10,16 +10,22 @@ public class AppProperties {
     private final Ports ports = new Ports();
     private final Discovery discovery = new Discovery();
     private final Storage storage = new Storage();
+    private final Saved saved = new Saved();
+    private final Http http = new Http();
     private final Files files = new Files();
     private final Rooms rooms = new Rooms();
     private final Retention retention = new Retention();
+    private final Security security = new Security();
 
     public Ports getPorts() { return ports; }
     public Discovery getDiscovery() { return discovery; }
     public Storage getStorage() { return storage; }
+    public Saved getSaved() { return saved; }
+    public Http getHttp() { return http; }
     public Files getFiles() { return files; }
     public Rooms getRooms() { return rooms; }
     public Retention getRetention() { return retention; }
+    public Security getSecurity() { return security; }
 
     public static class Ports {
         private int control = 5000;
@@ -40,11 +46,14 @@ public class AppProperties {
     public static class Discovery {
         private long intervalMs = 2000;
         private long timeoutMs = 8000;
+        private String peerPorts = "";
 
         public long getIntervalMs() { return intervalMs; }
         public void setIntervalMs(long intervalMs) { this.intervalMs = intervalMs; }
         public long getTimeoutMs() { return timeoutMs; }
         public void setTimeoutMs(long timeoutMs) { this.timeoutMs = timeoutMs; }
+        public String getPeerPorts() { return peerPorts; }
+        public void setPeerPorts(String peerPorts) { this.peerPorts = peerPorts; }
     }
 
     public static class Storage {
@@ -52,6 +61,20 @@ public class AppProperties {
 
         public String getDir() { return dir; }
         public void setDir(String dir) { this.dir = dir; }
+    }
+
+    public static class Saved {
+        private String dir = "./data/saved";
+
+        public String getDir() { return dir; }
+        public void setDir(String dir) { this.dir = dir; }
+    }
+
+    public static class Http {
+        private int tokenTtlMinutes = 15;
+
+        public int getTokenTtlMinutes() { return tokenTtlMinutes; }
+        public void setTokenTtlMinutes(int tokenTtlMinutes) { this.tokenTtlMinutes = tokenTtlMinutes; }
     }
 
     public static class Files {
@@ -73,5 +96,12 @@ public class AppProperties {
 
         public int getDays() { return days; }
         public void setDays(int days) { this.days = days; }
+    }
+
+    public static class Security {
+        private String keystorePath = "./data/security/private-peer.p12";
+
+        public String getKeystorePath() { return keystorePath; }
+        public void setKeystorePath(String keystorePath) { this.keystorePath = keystorePath; }
     }
 }
