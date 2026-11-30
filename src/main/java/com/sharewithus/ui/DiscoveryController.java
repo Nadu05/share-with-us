@@ -1,10 +1,13 @@
 package com.sharewithus.ui;
 
+import com.sharewithus.common.ShellHost;
+import com.sharewithus.common.ShellSection;
 import com.sharewithus.config.AppProperties;
 import com.sharewithus.discovery.DiscoveryRoomActionHandler;
 import com.sharewithus.discovery.DiscoveryService;
 import com.sharewithus.discovery.PresenceService;
 import com.sharewithus.discovery.model.DiscoveredRoom;
+import com.sharewithus.discovery.model.PeerStatus;
 import com.sharewithus.ui.components.PresenceBadge;
 import javafx.application.Platform;
 import javafx.fxml.FXML;
@@ -42,6 +45,8 @@ public class DiscoveryController {
     private final DiscoveryService discoveryService;
     private final AppProperties appProperties;
     private final ObjectProvider<DiscoveryRoomActionHandler> actionHandlerProvider;
+    private final ObjectProvider<PrivateChatRecipientSelection> recipientSelectionProvider;
+    private final ObjectProvider<ShellHost> shellHostProvider;
 
     @FXML private VBox rootPane;
     @FXML private TextField searchField;
@@ -57,6 +62,8 @@ public class DiscoveryController {
     @FXML private Label networkPortLabel;
     @FXML private Label networkHeartbeatLabel;
     @FXML private Label networkTimeoutLabel;
+    @FXML private VBox onlinePeersBox;
+    @FXML private Label noPeersLabel;
 
     @FXML private FlowPane roomsGridPane;
     @FXML private VBox emptyStatePane;
@@ -73,11 +80,15 @@ public class DiscoveryController {
             PresenceService presenceService,
             DiscoveryService discoveryService,
             AppProperties appProperties,
-            ObjectProvider<DiscoveryRoomActionHandler> actionHandlerProvider) {
+            ObjectProvider<DiscoveryRoomActionHandler> actionHandlerProvider,
+            ObjectProvider<PrivateChatRecipientSelection> recipientSelectionProvider,
+            ObjectProvider<ShellHost> shellHostProvider) {
         this.presenceService = presenceService;
         this.discoveryService = discoveryService;
         this.appProperties = appProperties;
         this.actionHandlerProvider = actionHandlerProvider;
+        this.recipientSelectionProvider = recipientSelectionProvider;
+        this.shellHostProvider = shellHostProvider;
     }
 
     @FXML
@@ -234,6 +245,60 @@ public class DiscoveryController {
                     + TIME_FMT.format(Instant.ofEpochMilli(lastScanMs)));
         } else {
             lastScanLabel.setText("Rooms refresh automatically · Listening for UDP beacons");
+        }
+
+        refreshOnlinePeers();
+    }
+
+    private void refreshOnlinePeers() {
+        if (onlinePeersBox == null || noPeersLabel == null) {
+            return;
+        }
+        List<PeerStatus> onlinePeers = presenceService.getOnlinePeers();
+        onlinePeersBox.getChildren().clear();
+
+        boolean empty = onlinePeers.isEmpty();
+        noPeersLabel.setVisible(empty);
+        noPeersLabel.setManaged(empty);
+
+        for (PeerStatus peer : onlinePeers) {
+            onlinePeersBox.getChildren().add(buildPeerRow(peer));
+        }
+    }
+
+    private HBox buildPeerRow(PeerStatus peer) {
+        HBox row = new HBox(8);
+        row.setAlignment(Pos.CENTER_LEFT);
+        row.getStyleClass().add("peer-row");
+
+        PresenceBadge dot = PresenceBadge.dotOnly(peer.online());
+
+        VBox info = new VBox(1);
+        Label nameLabel = new Label(peer.username());
+        nameLabel.setStyle("-fx-text-fill: #F8FAFC; -fx-font-size: 12px; -fx-font-weight: bold;");
+        Label endpointLabel = new Label(peer.ip() + ":" + peer.tlsPort());
+        endpointLabel.getStyleClass().addAll("text-meta", "mono-text");
+        info.getChildren().addAll(nameLabel, endpointLabel);
+
+        Region spacer = new Region();
+        HBox.setHgrow(spacer, Priority.ALWAYS);
+
+        Button dmButton = new Button("DM");
+        dmButton.getStyleClass().add("peer-dm-btn");
+        dmButton.setOnAction(event -> openDirectChat(peer));
+
+        row.getChildren().addAll(dot, info, spacer, dmButton);
+        return row;
+    }
+
+    private void openDirectChat(PeerStatus peer) {
+        PrivateChatRecipientSelection selection = recipientSelectionProvider.getIfAvailable();
+        ShellHost shellHost = shellHostProvider.getIfAvailable();
+        if (selection != null && shellHost != null) {
+            selection.set(peer.userId(), peer.username());
+            shellHost.navigateTo(ShellSection.DIRECT_CHATS);
+        } else {
+            showFeedback("Direct chat target ready: " + peer.username() + " (" + peer.ip() + ":" + peer.tlsPort() + ")");
         }
     }
 
