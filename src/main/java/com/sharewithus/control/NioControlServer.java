@@ -45,6 +45,8 @@ public class NioControlServer {
     private Thread selectorThread;
     private ExecutorService workerPool;
 
+    private final List<java.util.function.Consumer<PeerSession>> disconnectListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
+
     @Autowired
     public NioControlServer(AppProperties appProperties) {
         this(appProperties.getPorts().getControl());
@@ -56,6 +58,16 @@ public class NioControlServer {
 
     public void registerHandler(MessageType type, FrameHandler handler) {
         handlers.put(type, handler);
+    }
+
+    public void addDisconnectListener(java.util.function.Consumer<PeerSession> listener) {
+        if (listener != null) {
+            disconnectListeners.add(listener);
+        }
+    }
+
+    public void removeDisconnectListener(java.util.function.Consumer<PeerSession> listener) {
+        disconnectListeners.remove(listener);
     }
 
     public synchronized void start() throws IOException {
@@ -97,6 +109,22 @@ public class NioControlServer {
         return running.get();
     }
 
+    public PeerSession getSessionById(String sessionId) {
+        if (sessionId == null) {
+            return null;
+        }
+        for (PeerSession session : sessions.values()) {
+            if (sessionId.equals(session.getSessionId())) {
+                return session;
+            }
+        }
+        return null;
+    }
+
+    public java.util.Collection<PeerSession> getActiveSessions() {
+        return List.copyOf(sessions.values());
+    }
+
     public void sendToSession(PeerSession session, MessageType type, byte[] payload) {
         if (session == null || !session.getChannel().isOpen()) {
             return;
@@ -109,12 +137,30 @@ public class NioControlServer {
         }
     }
 
+    public void sendToSessionId(String sessionId, MessageType type, byte[] payload) {
+        PeerSession session = getSessionById(sessionId);
+        if (session != null) {
+            sendToSession(session, type, payload);
+        }
+    }
+
     public void sendToUser(String userId, MessageType type, byte[] payload) {
         if (userId == null) {
             return;
         }
         for (PeerSession session : sessions.values()) {
             if (userId.equals(session.getUserId())) {
+                sendToSession(session, type, payload);
+            }
+        }
+    }
+
+    public void sendToUserInRoom(String roomId, String userId, MessageType type, byte[] payload) {
+        if (roomId == null || userId == null) {
+            return;
+        }
+        for (PeerSession session : sessions.values()) {
+            if (roomId.equals(session.getRoomId()) && userId.equals(session.getUserId())) {
                 sendToSession(session, type, payload);
             }
         }
@@ -153,6 +199,8 @@ public class NioControlServer {
                         handleWrite(key);
                     }
                 }
+            } catch (java.nio.channels.ClosedSelectorException ignored) {
+                break;
             } catch (IOException e) {
                 if (running.get()) {
                     log.warn("Selector loop error: {}", e.getMessage());
@@ -235,11 +283,21 @@ public class NioControlServer {
     }
 
     private void closeSession(SelectionKey key, SocketChannel channel) {
-        sessions.remove(channel);
+        PeerSession removed = sessions.remove(channel);
         key.cancel();
         try {
             channel.close();
         } catch (IOException ignored) {
+        }
+        if (removed != null && workerPool != null && !workerPool.isShutdown()) {
+            for (java.util.function.Consumer<PeerSession> listener : disconnectListeners) {
+                workerPool.submit(() -> {
+                    try {
+                        listener.accept(removed);
+                    } catch (Exception ignored) {
+                    }
+                });
+            }
         }
     }
 

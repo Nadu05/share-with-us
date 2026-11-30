@@ -29,6 +29,8 @@ public class NioControlClient implements AutoCloseable {
 
     private final Map<MessageType, FrameHandler> handlers = new ConcurrentHashMap<>();
     private final Queue<ByteBuffer> writeQueue = new ConcurrentLinkedQueue<>();
+    private final Queue<SelectionKey> pendingWriteOps = new ConcurrentLinkedQueue<>();
+    private final List<Runnable> disconnectListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
     private final AtomicBoolean running = new AtomicBoolean(false);
 
     private Selector selector;
@@ -40,6 +42,20 @@ public class NioControlClient implements AutoCloseable {
 
     public void registerHandler(MessageType type, FrameHandler handler) {
         handlers.put(type, handler);
+    }
+
+    public void addDisconnectListener(Runnable listener) {
+        if (listener != null) {
+            disconnectListeners.add(listener);
+        }
+    }
+
+    public void removeDisconnectListener(Runnable listener) {
+        disconnectListeners.remove(listener);
+    }
+
+    public PeerSession getSession() {
+        return session;
     }
 
     public synchronized void connect(String host, int port) throws IOException {
@@ -72,7 +88,7 @@ public class NioControlClient implements AutoCloseable {
             throw new IllegalStateException("Client is not connected");
         }
         writeQueue.offer(FrameCodec.encode(type, payload));
-        key.interestOpsOr(SelectionKey.OP_WRITE);
+        pendingWriteOps.offer(key);
         selector.wakeup();
     }
 
@@ -83,6 +99,12 @@ public class NioControlClient implements AutoCloseable {
     private void runLoop() {
         while (running.get()) {
             try {
+                SelectionKey pendingKey;
+                while ((pendingKey = pendingWriteOps.poll()) != null) {
+                    if (pendingKey.isValid()) {
+                        pendingKey.interestOpsOr(SelectionKey.OP_WRITE);
+                    }
+                }
                 selector.select(500);
                 Iterator<SelectionKey> keys = selector.selectedKeys().iterator();
                 while (keys.hasNext()) {
@@ -97,10 +119,12 @@ public class NioControlClient implements AutoCloseable {
                         flushWrites();
                     }
                 }
+            } catch (java.nio.channels.ClosedSelectorException ignored) {
+                break;
             } catch (IOException e) {
                 if (running.get()) {
                     log.debug("Client selector error: {}", e.getMessage());
-                    close();
+                    handleRemoteDisconnect();
                 }
             }
         }
@@ -109,7 +133,7 @@ public class NioControlClient implements AutoCloseable {
     private void readFrames() throws IOException {
         int read = channel.read(session.getReadBuffer());
         if (read == -1) {
-            close();
+            handleRemoteDisconnect();
             return;
         }
         if (read == 0) {
@@ -119,7 +143,13 @@ public class NioControlClient implements AutoCloseable {
         for (Frame frame : frames) {
             FrameHandler handler = handlers.get(frame.type());
             if (handler != null) {
-                workerPool.submit(() -> handler.handle(session, frame));
+                workerPool.submit(() -> {
+                    try {
+                        handler.handle(session, frame);
+                    } catch (Exception ex) {
+                        log.error("Error in client frame handler for {}: {}", frame.type(), ex.getMessage(), ex);
+                    }
+                });
             }
         }
     }
@@ -138,10 +168,26 @@ public class NioControlClient implements AutoCloseable {
         }
     }
 
+    private void handleRemoteDisconnect() {
+        close();
+        for (Runnable listener : disconnectListeners) {
+            try {
+                listener.run();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
     @Override
     public synchronized void close() {
         if (!running.compareAndSet(true, false)) {
             return;
+        }
+        try {
+            if (channel != null && channel.isOpen()) {
+                flushWrites();
+            }
+        } catch (IOException ignored) {
         }
         if (selector != null) {
             selector.wakeup();
