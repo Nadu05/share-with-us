@@ -24,6 +24,10 @@ import java.security.GeneralSecurityException;
  * {@code PrivateChatService.stop()} is registered as the bean destroy method so
  * application shutdown closes the TLS listener, active sockets, and reader
  * threads.
+ *
+ * Member 2 supplies {@code PeerLookupGateway} through its scanned
+ * {@code @Service @Primary RoomService}; this configuration intentionally does
+ * not declare a duplicate or fallback lookup implementation.
  */
 @Configuration
 public class PrivateChatConfig {

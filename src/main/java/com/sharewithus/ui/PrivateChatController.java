@@ -41,7 +41,13 @@ import java.net.UnknownHostException;
 import java.net.URL;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
+import java.util.Arrays;
 import java.util.ResourceBundle;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * Controller for the Member 4 private chat view ({@code PrivateChatView.fxml}).
@@ -235,6 +241,10 @@ public class PrivateChatController implements Initializable {
         runOnFxThread(() -> {
             peerNameLabel.setText(displayName != null && !displayName.isBlank()
                     ? displayName : (recipientUserId != null ? recipientUserId : "Private Conversation"));
+            if (connectionStatusLabel != null) {
+                connectionStatusLabel.setText(recipientUserId == null
+                        ? "Waiting for recipient" : "Recipient selected");
+            }
             if (peerEndpointLabel != null) {
                 peerEndpointLabel.setText("Endpoint: unavailable");
             }
@@ -339,13 +349,29 @@ public class PrivateChatController implements Initializable {
     }
 
     private static boolean hasValidEndpoint(PeerStatus peer) {
-        if (peer.tlsPort() <= 0 || peer.tlsPort() > 65535
-                || peer.ip() == null || peer.ip().isBlank()
-                || !peer.ip().equals(peer.ip().trim())) {
+        return peer.tlsPort() > 0 && peer.tlsPort() <= 65535 && isValidIpAddress(peer.ip());
+    }
+
+    private static boolean hasValidEndpoint(PeerEndpoint endpoint) {
+        return endpoint != null
+                && endpoint.isPlausible()
+                && isValidIpAddress(endpoint.host());
+    }
+
+    private static boolean sameIpAddress(String first, String second) {
+        try {
+            return Arrays.equals(InetAddress.getByName(first).getAddress(),
+                    InetAddress.getByName(second).getAddress());
+        } catch (UnknownHostException ex) {
             return false;
         }
+    }
 
-        String ip = peer.ip();
+    private static boolean isValidIpAddress(String address) {
+        if (address == null || address.isBlank() || !address.equals(address.trim())) {
+            return false;
+        }
+        String ip = address;
         if (ip.indexOf(':') >= 0) {
             try {
                 return InetAddress.getByName(ip) instanceof Inet6Address;
@@ -377,6 +403,10 @@ public class PrivateChatController implements Initializable {
             }
         }
         return true;
+    }
+
+    private static String formatEndpoint(String host, int port) {
+        return (host.contains(":") ? "[" + host + "]" : host) + ":" + port;
     }
 
     private void detachPresenceListener() {
@@ -427,7 +457,7 @@ public class PrivateChatController implements Initializable {
     }
 
     // ------------------------------------------------------------------
-    // Manual connection test (temporary; PEER_LOOKUP pending team approval)
+    // Direct TLS connection (endpoint resolved through Member 2 PEER_LOOKUP)
     // ------------------------------------------------------------------
 
     @FXML
@@ -490,53 +520,112 @@ public class PrivateChatController implements Initializable {
     }
 
     /**
-     * PEER_LOOKUP path (Member 2 contract pending): resolves the selected
-     * recipient's endpoint through {@link PeerLookupGateway}, validates it,
-     * then opens a direct TLS connection. Stale responses are discarded via
-     * {@link #lookupGeneration} when the recipient changes mid-flight.
+     * Resolves the selected recipient through {@link PeerLookupGateway} away
+     * from the JavaFX thread, validates the returned address, then opens a
+     * direct TLS connection. Stale responses are discarded when the selected
+     * recipient changes mid-flight.
      */
     private void lookupAndConnect(PeerLookupGateway gateway, String recipient) {
         int generation = ++lookupGeneration;
-        runOnFxThread(() -> setConnectionStatus("Looking up " + recipient + "…"));
-        try {
-            gateway.lookup(recipient).whenComplete((endpoint, error) -> {
-                if (generation != lookupGeneration || !recipient.equals(recipientUserId)) {
-                    return; // stale: recipient changed while lookup was in flight
-                }
-                if (error != null) {
-                    runOnFxThread(() -> {
-                        setConnectionStatus("Lookup failed");
-                        showAlert("Recipient lookup failed",
-                                "Could not resolve " + recipient + ": " + safeMessage(error));
-                    });
+        runOnFxThread(() -> {
+            if (isCurrentLookup(generation, recipient)) {
+                clearDiscoveredEndpoint();
+                setConnectionStatus("Looking up " + recipient + " via TCP 5000…");
+            }
+        });
+
+        Thread lookupThread = new Thread(() -> {
+            try {
+                CompletableFuture<PeerEndpoint> lookup = gateway.lookup(recipient);
+                if (lookup == null) {
+                    completePeerLookup(generation, recipient, null,
+                            new IllegalStateException("Lookup service returned no result"));
                     return;
                 }
-                if (endpoint == null || !endpoint.isPlausible()) {
-                    runOnFxThread(() -> {
-                        setConnectionStatus("Lookup failed");
-                        showAlert("Invalid lookup result",
-                                "The lookup returned no usable endpoint for " + recipient + ".");
-                    });
-                    return;
-                }
-                runOnFxThread(() -> {
-                    if (hostField != null) {
-                        hostField.setText(endpoint.host());
-                    }
-                    if (portField != null) {
-                        portField.setText(String.valueOf(endpoint.tlsPort()));
-                    }
-                    setConnectionStatus("Endpoint found: " + endpoint.host()
-                            + ":" + endpoint.tlsPort() + " — connecting…");
-                });
-                connectToEndpoint(endpoint.host(), endpoint.tlsPort());
-            });
-        } catch (RuntimeException e) {
-            runOnFxThread(() -> {
-                setConnectionStatus("Lookup failed");
-                showAlert("Recipient lookup failed", safeMessage(e));
-            });
+                lookup.orTimeout(5, TimeUnit.SECONDS)
+                        .whenComplete((endpoint, error) ->
+                                completePeerLookup(generation, recipient, endpoint, error));
+            } catch (RuntimeException e) {
+                completePeerLookup(generation, recipient, null, e);
+            }
+        }, "PrivateChat-PeerLookup");
+        lookupThread.setDaemon(true);
+        lookupThread.start();
+    }
+
+    private void completePeerLookup(int generation,
+                                    String recipient,
+                                    PeerEndpoint endpoint,
+                                    Throwable error) {
+        Throwable cause = unwrapLookupError(error);
+        runOnFxThread(() -> {
+            if (!isCurrentLookup(generation, recipient)) {
+                return;
+            }
+            if (cause != null) {
+                clearDiscoveredEndpoint();
+                setConnectionStatus(lookupFailureStatus(cause));
+                return;
+            }
+            if (!hasValidEndpoint(endpoint)) {
+                clearDiscoveredEndpoint();
+                setConnectionStatus("Peer lookup returned an invalid endpoint");
+                return;
+            }
+
+            PresenceService currentPresence = presenceProvider.getIfAvailable();
+            PeerStatus status = currentPresence == null
+                    ? null : currentPresence.getPeerStatus(recipient).orElse(null);
+            if (status == null || !recipient.equals(status.userId())) {
+                clearDiscoveredEndpoint();
+                setConnectionStatus("Current peer presence unavailable; lookup endpoint was not used");
+                return;
+            }
+            if (!status.online()) {
+                clearDiscoveredEndpoint();
+                setConnectionStatus("Recipient is offline");
+                return;
+            }
+            if (!hasValidEndpoint(status)
+                    || status.tlsPort() != endpoint.tlsPort()
+                    || !sameIpAddress(status.ip(), endpoint.host())) {
+                clearDiscoveredEndpoint();
+                setConnectionStatus("Lookup endpoint does not match current peer presence");
+                return;
+            }
+
+            String host = endpoint.host().trim();
+            String formattedEndpoint = formatEndpoint(host, endpoint.tlsPort());
+            if (peerEndpointLabel != null) {
+                peerEndpointLabel.setText("Endpoint: " + formattedEndpoint);
+            }
+            setConnectionStatus("Endpoint resolved via TCP 5000: " + formattedEndpoint
+                    + " — opening TLS (peer identity not verified)");
+            connectToEndpoint(host, endpoint.tlsPort());
+        });
+    }
+
+    private boolean isCurrentLookup(int generation, String recipient) {
+        return !disposed && generation == lookupGeneration && recipient.equals(recipientUserId);
+    }
+
+    private static Throwable unwrapLookupError(Throwable error) {
+        Throwable cause = error;
+        while ((cause instanceof CompletionException || cause instanceof ExecutionException)
+                && cause.getCause() != null) {
+            cause = cause.getCause();
         }
+        return cause;
+    }
+
+    private static String lookupFailureStatus(Throwable error) {
+        if (error instanceof TimeoutException) {
+            return "Peer lookup timed out";
+        }
+        if (error instanceof IOException) {
+            return "TCP 5000 control server unavailable";
+        }
+        return "Peer lookup failed: " + safeMessage(error);
     }
 
     private void connectToEndpoint(String host, int port) {

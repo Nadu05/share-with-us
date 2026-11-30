@@ -6,6 +6,9 @@ import com.sharewithus.config.AppProperties;
 import com.sharewithus.config.PrivateChatConfig;
 import com.sharewithus.crypto.TlsKeyStoreManager;
 import com.sharewithus.transfer.PrivateChatService;
+import com.sharewithus.transfer.PeerEndpoint;
+import com.sharewithus.transfer.PeerLookupGateway;
+import javafx.scene.control.Label;
 import javafx.application.Platform;
 import javafx.scene.Node;
 import javafx.scene.Parent;
@@ -19,15 +22,26 @@ import org.springframework.context.annotation.AnnotationConfigApplicationContext
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.net.ConnectException;
+import java.util.concurrent.CompletableFuture;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /**
  * Verifies {@link PrivateChatViewRegistrar} registers DIRECT_CHATS and that
@@ -85,6 +99,10 @@ class PrivateChatViewRegistrarTest {
     }
 
     private AnnotationConfigApplicationContext minimalContext() {
+        return minimalContext(null);
+    }
+
+    private AnnotationConfigApplicationContext minimalContext(PeerLookupGateway lookupGateway) {
         AppProperties props = new AppProperties();
         props.getSecurity().setKeystorePath(tempDir.resolve("registrar-test.p12").toString());
         props.getPorts().setTls(0);
@@ -112,8 +130,72 @@ class PrivateChatViewRegistrarTest {
         ctx.getBeanFactory().registerSingleton("presenceService", presenceStub);
         recipientSelection = new PrivateChatRecipientSelection();
         ctx.getBeanFactory().registerSingleton("privateChatRecipientSelection", recipientSelection);
+        if (lookupGateway != null) {
+            ctx.getBeanFactory().registerSingleton("peerLookupGateway", lookupGateway);
+        }
         ctx.refresh();
         return ctx;
+    }
+
+    private PrivateChatController loadPrivateChatController(AnnotationConfigApplicationContext ctx)
+            throws Exception {
+        AtomicReference<Object> controllerRef = new AtomicReference<>();
+        onFxThread(() -> {
+            try {
+                javafx.fxml.FXMLLoader loader = new javafx.fxml.FXMLLoader(
+                        getClass().getResource("/fxml/PrivateChatView.fxml"));
+                loader.setControllerFactory(ctx::getBean);
+                loader.load();
+                controllerRef.set(loader.getController());
+            } catch (java.io.IOException e) {
+                throw new IllegalStateException(e);
+            }
+            return null;
+        });
+        return (PrivateChatController) controllerRef.get();
+    }
+
+    private static void invokeConnect(PrivateChatController controller) throws Exception {
+        onFxThread(() -> {
+            java.lang.reflect.Method method = PrivateChatController.class.getDeclaredMethod("handleConnect");
+            method.setAccessible(true);
+            method.invoke(controller);
+            return null;
+        });
+    }
+
+    private static Label controllerLabel(PrivateChatController controller, String fieldName) throws Exception {
+        return controllerField(controller, fieldName, Label.class);
+    }
+
+    private static <T> T controllerField(PrivateChatController controller, String fieldName, Class<T> type)
+            throws Exception {
+        java.lang.reflect.Field field = PrivateChatController.class.getDeclaredField(fieldName);
+        field.setAccessible(true);
+        return type.cast(field.get(controller));
+    }
+
+    private static void setControllerService(PrivateChatController controller, PrivateChatService service)
+            throws Exception {
+        java.lang.reflect.Field field = PrivateChatController.class.getDeclaredField("service");
+        field.setAccessible(true);
+        field.set(controller, service);
+    }
+
+    private static CountDownLatch awaitLabelText(Label label, String expectedText) throws Exception {
+        CountDownLatch latch = new CountDownLatch(1);
+        onFxThread(() -> {
+            label.textProperty().addListener((observable, oldText, newText) -> {
+                if (newText != null && newText.contains(expectedText)) {
+                    latch.countDown();
+                }
+            });
+            if (label.getText() != null && label.getText().contains(expectedText)) {
+                latch.countDown();
+            }
+            return null;
+        });
+        return latch;
     }
 
     @BeforeAll
@@ -384,6 +466,198 @@ class PrivateChatViewRegistrarTest {
                 return null;
             });
             assertThat(presenceStub.listenerCount()).isZero();
+        }
+    }
+
+    @Test
+    @DisplayName("peer lookup uses the selected user ID off FX and connects only to a valid endpoint")
+    void peerLookup_successUsesGatewayOffFxThread() throws Exception {
+        AtomicReference<String> requestedUserId = new AtomicReference<>();
+        AtomicBoolean lookupRanOnFxThread = new AtomicBoolean(true);
+        CountDownLatch lookupCalled = new CountDownLatch(1);
+        PeerLookupGateway gateway = userId -> {
+            requestedUserId.set(userId);
+            lookupRanOnFxThread.set(Platform.isFxApplicationThread());
+            lookupCalled.countDown();
+            return CompletableFuture.completedFuture(new PeerEndpoint("10.20.30.40", 5001));
+        };
+
+        try (AnnotationConfigApplicationContext ctx = minimalContext(gateway)) {
+            PrivateChatController controller = loadPrivateChatController(ctx);
+            PrivateChatService service = mock(PrivateChatService.class);
+            when(service.isRunning()).thenReturn(true);
+            when(service.connectToPeer("10.20.30.40", 5001))
+                    .thenReturn(mock(javax.net.ssl.SSLSocket.class));
+            setControllerService(controller, service);
+            presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
+                    "recipient-42", "Alice", "10.20.30.40", 5000, 5001, 8080, true, 1L));
+            onFxThread(() -> { controller.setRecipient("recipient-42", "Alice"); return null; });
+
+            invokeConnect(controller);
+
+            assertThat(lookupCalled.await(5, TimeUnit.SECONDS)).isTrue();
+            verify(service, timeout(5000)).connectToPeer("10.20.30.40", 5001);
+            onFxThread(() -> null);
+
+            assertThat(requestedUserId.get()).isEqualTo("recipient-42");
+            assertThat(lookupRanOnFxThread).isFalse();
+            assertThat(controllerLabel(controller, "peerEndpointLabel").getText())
+                    .isEqualTo("Endpoint: 10.20.30.40:5001");
+            javafx.scene.control.Button sendButton =
+                    (javafx.scene.control.Button) controllerField(
+                            controller, "privateChatRoot", Parent.class).lookup("#sendP2PButton");
+            assertThat(sendButton.isDisabled()).isTrue();
+            controller.dispose();
+        }
+    }
+
+    @Test
+    @DisplayName("peer lookup errors and malformed endpoints clear stale endpoint display")
+    void peerLookup_failuresClearEndpointAndReportState() throws Exception {
+        assertLookupFailure(
+                CompletableFuture.failedFuture(new IllegalStateException("Target peer not found in room")),
+                "Target peer not found in room");
+        assertLookupFailure(
+                CompletableFuture.failedFuture(new TimeoutException("lookup timed out")),
+                "timed out");
+        assertLookupFailure(
+                CompletableFuture.failedFuture(new ConnectException("Connection refused")),
+                "control server unavailable");
+        assertLookupFailure(
+                CompletableFuture.completedFuture(new PeerEndpoint("not-an-ip", 5001)),
+                "invalid endpoint");
+        assertLookupFailure(
+                CompletableFuture.completedFuture(new PeerEndpoint("192.168.1.10", 0)),
+                "invalid endpoint");
+    }
+
+    @Test
+    @DisplayName("a successful lookup is rejected when current presence says the recipient is offline")
+    void peerLookup_offlinePresencePreventsConnectingToStaleEndpoint() throws Exception {
+        PeerLookupGateway gateway = userId ->
+                CompletableFuture.completedFuture(new PeerEndpoint("192.168.1.10", 5001));
+        try (AnnotationConfigApplicationContext ctx = minimalContext(gateway)) {
+            PrivateChatController controller = loadPrivateChatController(ctx);
+            PrivateChatService service = mock(PrivateChatService.class);
+            setControllerService(controller, service);
+            presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
+                    "peer-target", "Alice", "192.168.1.10", 5000, 5001, 8080, false, 1L));
+            onFxThread(() -> { controller.setRecipient("peer-target", "Alice"); return null; });
+            Label statusLabel = controllerLabel(controller, "connectionStatusLabel");
+            CountDownLatch statusUpdated = awaitLabelText(statusLabel, "Recipient is offline");
+
+            invokeConnect(controller);
+
+            assertThat(statusUpdated.await(5, TimeUnit.SECONDS)).isTrue();
+            onFxThread(() -> null);
+            assertThat(controllerLabel(controller, "peerEndpointLabel").getText())
+                    .isEqualTo("Endpoint: unavailable");
+            verify(service, never()).connectToPeer(anyString(), anyInt());
+            controller.dispose();
+        }
+    }
+
+    @Test
+    @DisplayName("a cached lookup endpoint is rejected when it does not match live presence")
+    void peerLookup_cachedEndpointCannotProveCurrentAvailability() throws Exception {
+        PeerLookupGateway gateway = userId ->
+                CompletableFuture.completedFuture(new PeerEndpoint("192.168.1.9", 5001));
+        try (AnnotationConfigApplicationContext ctx = minimalContext(gateway)) {
+            PrivateChatController controller = loadPrivateChatController(ctx);
+            PrivateChatService service = mock(PrivateChatService.class);
+            setControllerService(controller, service);
+            presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
+                    "peer-target", "Alice", "192.168.1.10", 5000, 5001, 8080, true, 1L));
+            onFxThread(() -> { controller.setRecipient("peer-target", "Alice"); return null; });
+            Label statusLabel = controllerLabel(controller, "connectionStatusLabel");
+            CountDownLatch statusUpdated =
+                    awaitLabelText(statusLabel, "does not match current peer presence");
+
+            invokeConnect(controller);
+
+            assertThat(statusUpdated.await(5, TimeUnit.SECONDS)).isTrue();
+            onFxThread(() -> null);
+            assertThat(controllerLabel(controller, "peerEndpointLabel").getText())
+                    .isEqualTo("Endpoint: unavailable");
+            verify(service, never()).connectToPeer(anyString(), anyInt());
+            controller.dispose();
+        }
+    }
+
+    @Test
+    @DisplayName("a lookup result without current presence is not used to connect")
+    void peerLookup_requiresCurrentPresenceForAvailability() throws Exception {
+        PeerLookupGateway gateway = userId ->
+                CompletableFuture.completedFuture(new PeerEndpoint("192.168.1.10", 5001));
+        try (AnnotationConfigApplicationContext ctx = minimalContext(gateway)) {
+            PrivateChatController controller = loadPrivateChatController(ctx);
+            PrivateChatService service = mock(PrivateChatService.class);
+            setControllerService(controller, service);
+            onFxThread(() -> { controller.setRecipient("peer-target", "Alice"); return null; });
+            Label statusLabel = controllerLabel(controller, "connectionStatusLabel");
+            CountDownLatch statusUpdated =
+                    awaitLabelText(statusLabel, "Current peer presence unavailable");
+
+            invokeConnect(controller);
+
+            assertThat(statusUpdated.await(5, TimeUnit.SECONDS)).isTrue();
+            onFxThread(() -> null);
+            assertThat(controllerLabel(controller, "peerEndpointLabel").getText())
+                    .isEqualTo("Endpoint: unavailable");
+            verify(service, never()).connectToPeer(anyString(), anyInt());
+            controller.dispose();
+        }
+    }
+
+    private void assertLookupFailure(CompletableFuture<PeerEndpoint> result, String expectedStatus)
+            throws Exception {
+        try (AnnotationConfigApplicationContext ctx = minimalContext(userId -> result)) {
+            PrivateChatController controller = loadPrivateChatController(ctx);
+            presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
+                    "peer-target", "Alice", "192.168.1.10", 5000, 5001, 8080, true, 1L));
+            onFxThread(() -> { controller.setRecipient("peer-target", "Alice"); return null; });
+            Label statusLabel = controllerLabel(controller, "connectionStatusLabel");
+            CountDownLatch statusUpdated = awaitLabelText(statusLabel, expectedStatus);
+
+            invokeConnect(controller);
+
+            assertThat(statusUpdated.await(5, TimeUnit.SECONDS)).isTrue();
+            onFxThread(() -> null);
+            assertThat(statusLabel.getText()).contains(expectedStatus);
+            assertThat(controllerLabel(controller, "peerEndpointLabel").getText())
+                    .isEqualTo("Endpoint: unavailable");
+            controller.dispose();
+        }
+    }
+
+    @Test
+    @DisplayName("a delayed lookup cannot overwrite a newly selected recipient")
+    void peerLookup_staleResponseIsDiscardedAfterRecipientChange() throws Exception {
+        CompletableFuture<PeerEndpoint> pendingLookup = new CompletableFuture<>();
+        CountDownLatch lookupCalled = new CountDownLatch(1);
+        PeerLookupGateway gateway = userId -> {
+            lookupCalled.countDown();
+            return pendingLookup;
+        };
+
+        try (AnnotationConfigApplicationContext ctx = minimalContext(gateway)) {
+            PrivateChatController controller = loadPrivateChatController(ctx);
+            PrivateChatService service = mock(PrivateChatService.class);
+            setControllerService(controller, service);
+            onFxThread(() -> { controller.setRecipient("peer-old", "Old peer"); return null; });
+            invokeConnect(controller);
+            assertThat(lookupCalled.await(5, TimeUnit.SECONDS)).isTrue();
+
+            presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
+                    "peer-new", "New peer", "192.168.1.22", 5000, 5001, 8080, true, 2L));
+            onFxThread(() -> { controller.setRecipient("peer-new", "New peer"); return null; });
+            pendingLookup.complete(new PeerEndpoint("10.20.30.40", 5001));
+            onFxThread(() -> null);
+
+            assertThat(controllerLabel(controller, "peerEndpointLabel").getText())
+                    .isEqualTo("Endpoint: 192.168.1.22:5001");
+            verify(service, never()).connectToPeer(anyString(), anyInt());
+            controller.dispose();
         }
     }
 
