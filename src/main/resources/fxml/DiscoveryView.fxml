@@ -112,6 +112,15 @@
                 <Label fx:id="networkHeartbeatLabel" text="Heartbeat · Every 2 seconds" styleClass="text-meta"/>
                 <Label fx:id="networkTimeoutLabel" text="Offline timeout · 8 seconds" styleClass="text-meta"/>
             </VBox>
+
+            <VBox spacing="8" VBox.vgrow="ALWAYS">
+                <Label text="People online on LAN" styleClass="heading-md"/>
+                <VBox fx:id="onlinePeersBox" spacing="6"/>
+                <Label fx:id="noPeersLabel"
+                       text="No other peers detected yet."
+                       styleClass="text-meta"
+                       wrapText="true"/>
+            </VBox>
         </VBox>
 
         <!-- Right Live Discovered Room Cards Grid -->
