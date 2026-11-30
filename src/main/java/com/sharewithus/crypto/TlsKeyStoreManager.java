@@ -58,13 +58,11 @@ import java.util.function.Function;
  * No {@code keytool} subprocess is spawned, so passwords are never exposed as
  * process arguments and no command-line timeout/cleanup handling is required.</p>
  *
- * <p><b>Unresolved integration requirement:</b> the project does not yet define how
- * self-signed peer certificates are authenticated. {@link #createSslContext()} uses
- * the default JSSE trust managers, which reject self-signed peer certificates on
- * outbound connections. A peer trust policy must be decided by the team leader before
- * direct P2P transfers can authenticate peers; callers may supply custom
- * {@link TrustManager}s via {@link #createSslContext(TrustManager[])} once that
- * policy is defined.</p>
+ * <p>Production wiring supplies a provisional self-signed-certificate trust
+ * manager so TLS can complete the first-contact fingerprint approval flow.
+ * The application must pin the certificate to the claimed user ID before
+ * using that connection for private payloads. The default
+ * {@link #createSslContext()} continues to use JSSE's standard trust policy.</p>
  */
 @Component
 public class TlsKeyStoreManager {

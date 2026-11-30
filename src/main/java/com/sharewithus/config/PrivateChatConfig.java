@@ -1,15 +1,18 @@
 package com.sharewithus.config;
 
 import com.sharewithus.crypto.TlsKeyStoreManager;
+import com.sharewithus.crypto.ProvisionalSelfSignedTrustManager;
 import com.sharewithus.transfer.PrivateChatService;
 import com.sharewithus.transfer.PrivateFrameCodec;
 import com.sharewithus.transfer.PrivateTlsPeer;
+import com.sharewithus.transfer.PeerTrustStore;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Lazy;
 
 import java.io.IOException;
 import java.security.GeneralSecurityException;
+import javax.net.ssl.TrustManager;
 
 /**
  * Member 4 Spring wiring for the direct P2P private transfer stack.
@@ -44,13 +47,23 @@ public class PrivateChatConfig {
                                          PrivateFrameCodec privateFrameCodec,
                                          TlsKeyStoreManager keyStoreManager)
             throws GeneralSecurityException, IOException {
-        return new PrivateTlsPeer(appProperties, privateFrameCodec, keyStoreManager);
+        TrustManager[] trustManagers = {new ProvisionalSelfSignedTrustManager()};
+        return new PrivateTlsPeer(appProperties, privateFrameCodec,
+                keyStoreManager.createSslContext(trustManagers));
+    }
+
+    @Bean
+    @Lazy
+    public PeerTrustStore peerTrustStore(AppProperties appProperties) throws IOException {
+        return new PeerTrustStore(java.nio.file.Path.of(
+                appProperties.getSecurity().getPeerTrustPath()));
     }
 
     @Bean(destroyMethod = "stop")
     @Lazy
     public PrivateChatService privateChatService(PrivateTlsPeer privateTlsPeer,
-                                                 AppProperties appProperties) {
-        return new PrivateChatService(privateTlsPeer, appProperties);
+                                                 AppProperties appProperties,
+                                                 PeerTrustStore peerTrustStore) {
+        return new PrivateChatService(privateTlsPeer, appProperties, peerTrustStore);
     }
 }

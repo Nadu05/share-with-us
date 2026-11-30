@@ -26,12 +26,10 @@ public final class PrivateChatNetworkLifecycleListener implements NetworkLifecyc
         }
         PrivateChatService current = serviceProvider.getObject();
         service = current;
-        if (!current.isRunning()) {
-            try {
-                current.start();
-            } catch (IOException e) {
-                throw new IllegalStateException("Could not start the private TLS listener", e);
-            }
+        try {
+            current.startForAuthenticatedUser(session.userId());
+        } catch (IOException e) {
+            throw new IllegalStateException("Could not start the private TLS listener", e);
         }
     }
 

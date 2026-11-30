@@ -101,8 +101,19 @@ class PrivateChatServiceTest {
         PrivateTlsPeer peer = new PrivateTlsPeer(0, peerCodec, testSslContext);
         PrivateChatService service = new PrivateChatService(peer, appProperties);
         services.add(service);
+        installTestTrustApproval(service);
         service.start();
         return service;
+    }
+
+    private static void installTestTrustApproval(PrivateChatService service) {
+        service.setStatusListener(new PrivateChatService.StatusListener() {
+            @Override
+            public java.util.concurrent.CompletableFuture<Boolean> requestPeerTrust(
+                    String claimedUserId, String fingerprint, String previousFingerprint) {
+                return java.util.concurrent.CompletableFuture.completedFuture(true);
+            }
+        });
     }
 
     private static PrivateFrame textInit(String senderId, long sizeBytes) {
@@ -773,6 +784,7 @@ class PrivateChatServiceTest {
             PrivateChatService receiver = new PrivateChatService(
                     new PrivateTlsPeer(0, codec, testSslContext), appProperties);
             services.add(receiver);
+            installTestTrustApproval(receiver);
             RecordingListener receiverListener = new RecordingListener();
             receiver.setListener(receiverListener);
 
@@ -987,6 +999,7 @@ class PrivateChatServiceTest {
         };
         PrivateChatService receiver = new PrivateChatService(slowPeer, appProperties);
         services.add(receiver);
+        installTestTrustApproval(receiver);
         RecordingListener receiverListener = new RecordingListener();
         receiver.setListener(receiverListener);
 
@@ -1542,7 +1555,7 @@ class PrivateChatServiceTest {
     }
 
     @Test
-    @DisplayName("public payload operations fail closed until identity and key exchange exist")
+    @DisplayName("low-level payload APIs remain closed without the verified application flow")
     void publicPayloadOperations_failClosed() throws Exception {
         PrivateChatService service = newServiceUnchecked();
 

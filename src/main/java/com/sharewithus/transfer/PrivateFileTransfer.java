@@ -345,9 +345,44 @@ public final class PrivateFileTransfer {
                 throw new GeneralSecurityException("SHA-256 must be 64 hex characters");
             }
             Files.createDirectories(targetDir);
-            Path temp = targetDir.resolve("." + safe + ".part-" + UUID.randomUUID());
-            Path fin = targetDir.resolve(safe);
-            Reassembler r = new Reassembler(targetDir, safe, declaredSize,
+            return beginWithTargetName(targetDir, safe, safe, declaredSize, sha256Hex,
+                    maxFileSizeBytes, effectiveLimit);
+        }
+
+        static Reassembler beginWithUniqueTargetName(
+                Path targetDir, String fileName, String targetFileName,
+                long declaredSize, String sha256Hex, long maxFileSizeBytes)
+                throws IOException, GeneralSecurityException {
+            Objects.requireNonNull(targetDir, "Target directory must not be null");
+            String safeName = sanitizeFileName(fileName);
+            String safeTargetName = sanitizeFileName(targetFileName);
+            if (safeName == null || safeTargetName == null) {
+                throw new GeneralSecurityException("Unsafe or empty private filename");
+            }
+            if (maxFileSizeBytes < 0) {
+                throw new IllegalArgumentException("maxFileSizeBytes must not be negative");
+            }
+            long effectiveLimit = Math.min(maxFileSizeBytes, MAX_FILE_SIZE_BYTES);
+            return beginWithTargetName(targetDir, safeName, safeTargetName, declaredSize,
+                    sha256Hex, maxFileSizeBytes, effectiveLimit);
+        }
+
+        private static Reassembler beginWithTargetName(
+                Path targetDir, String metadataFileName, String targetFileName,
+                long declaredSize, String sha256Hex, long maxFileSizeBytes,
+                long effectiveLimit)
+                throws IOException, GeneralSecurityException {
+            if (declaredSize < 0 || declaredSize > effectiveLimit) {
+                throw new GeneralSecurityException("Declared file size " + declaredSize
+                        + " outside allowed range (0.." + effectiveLimit + ")");
+            }
+            if (sha256Hex == null || sha256Hex.length() != 64) {
+                throw new GeneralSecurityException("SHA-256 must be 64 hex characters");
+            }
+            Files.createDirectories(targetDir);
+            Path temp = targetDir.resolve("." + targetFileName + ".part-" + UUID.randomUUID());
+            Path fin = targetDir.resolve(targetFileName);
+            Reassembler r = new Reassembler(targetDir, metadataFileName, declaredSize,
                     sha256Hex.toLowerCase(Locale.ROOT), temp, fin);
             r.raf = new RandomAccessFile(temp.toFile(), "rw");
             return r;

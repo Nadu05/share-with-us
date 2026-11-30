@@ -34,7 +34,7 @@ class PrivateChatNetworkLifecycleListenerTest {
 
         lifecycle.onAuthenticated(authenticatedSession(), null);
 
-        verify(service).start();
+        verify(service).startForAuthenticatedUser("user-1");
     }
 
     @Test
@@ -48,7 +48,7 @@ class PrivateChatNetworkLifecycleListenerTest {
 
         lifecycle.onAuthenticated(authenticatedSession(), null);
 
-        verify(service, never()).start();
+        verify(service).startForAuthenticatedUser("user-1");
     }
 
     @Test
@@ -75,7 +75,7 @@ class PrivateChatNetworkLifecycleListenerTest {
         lifecycle.onAuthenticated(authenticatedSession(), null);
         lifecycle.onSignOut();
 
-        verify(service).start();
+        verify(service).startForAuthenticatedUser("user-1");
         verify(service).stop();
         verify(provider, never()).getIfAvailable();
     }
@@ -86,7 +86,8 @@ class PrivateChatNetworkLifecycleListenerTest {
         PrivateChatService service = mock(PrivateChatService.class);
         when(provider.getObject()).thenReturn(service);
         when(service.isRunning()).thenReturn(false);
-        org.mockito.Mockito.doThrow(new IOException("port unavailable")).when(service).start();
+        org.mockito.Mockito.doThrow(new IOException("port unavailable"))
+                .when(service).startForAuthenticatedUser("user-1");
         PrivateChatNetworkLifecycleListener lifecycle =
                 new PrivateChatNetworkLifecycleListener(provider);
 

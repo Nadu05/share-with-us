@@ -32,11 +32,11 @@ import java.util.concurrent.TimeUnit;
  * - Integration with {@link PrivateFrameCodec} for protocol framing.
  * - Clean start and graceful shutdown.
  *
- * <p><b>Unresolved integration requirement:</b> peer certificate authentication for
- * self-signed certificates is not yet defined by the project. This class performs the
- * TLS 1.3 handshake but does not by itself authenticate a peer's identity; the trust
- * policy must be decided by the team leader and supplied via the {@link SSLContext}
- * used to construct this peer.</p>
+ * <p>Mutual TLS requests a client certificate on accepted connections. The
+ * application's provisional trust manager permits only valid self-signed
+ * certificates to complete the handshake; {@link PrivateChatService} must
+ * compare the certificate fingerprint to the intended user ID's local pin
+ * before any payload is sent or processed.</p>
  */
 public class PrivateTlsPeer {
 
@@ -140,6 +140,7 @@ public class PrivateTlsPeer {
         serverSocket = (SSLServerSocket) ssf.createServerSocket(port);
         try {
             serverSocket.setEnabledProtocols(ENABLED_PROTOCOLS);
+            serverSocket.setNeedClientAuth(true);
             running = true;
 
             int boundPort = serverSocket.getLocalPort();
@@ -316,11 +317,8 @@ public class PrivateTlsPeer {
     /**
      * Establishes an outbound direct P2P TLS 1.3 connection to a remote peer.
      *
-     * <p>The TLS handshake only encrypts the channel; it does not by itself
-     * authenticate the remote peer's identity. Peer certificate trust for
-     * self-signed certificates is an unresolved integration requirement (see class
-     * documentation), so the {@link SSLContext} supplied at construction determines
-     * whether the remote certificate is accepted.</p>
+     * <p>The TLS handshake is mutual. The application still has to pin the peer
+     * certificate to its selected user ID before it sends private payload data.</p>
      *
      * @param host recipient LAN IP
      * @param port recipient TLS port

@@ -27,6 +27,7 @@ class PrivateChatConfigTest {
     private AppProperties tempProperties() {
         AppProperties props = new AppProperties();
         props.getSecurity().setKeystorePath(tempDir.resolve("lazy-test.p12").toString());
+        props.getSecurity().setPeerTrustPath(tempDir.resolve("peer-trust.properties").toString());
         props.getPorts().setTls(0); // ephemeral; still must not bind until start()
         return props;
     }

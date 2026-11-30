@@ -825,7 +825,7 @@ class PrivateChatViewRegistrarTest {
 
                 // TLS open -> badge reflects channel only.
                 onFxThread(() -> { c.setTlsStatus("open"); return null; });
-                assertThat(liveBadge.getText()).isEqualTo("TLS Channel Open • Identity Unverified");
+                assertThat(liveBadge.getText()).isEqualTo("TLS Channel Open • Verifying Peer");
 
                 // Transfer/status text must NOT alter the badge.
                 onFxThread(() -> {
@@ -835,7 +835,7 @@ class PrivateChatViewRegistrarTest {
                     c.setConnectionStatusPublic("Protocol error");
                     return null;
                 });
-                assertThat(liveBadge.getText()).isEqualTo("TLS Channel Open • Identity Unverified");
+                assertThat(liveBadge.getText()).isEqualTo("TLS Channel Open • Verifying Peer");
 
                 // Ambiguous "not open" must not produce an open badge.
                 onFxThread(() -> { c.setTlsStatus("closed"); return null; });
@@ -881,7 +881,7 @@ class PrivateChatViewRegistrarTest {
                     c.onConnectAttemptFailed();
                     return null;
                 });
-                assertThat(liveBadge.getText()).isEqualTo("TLS Channel Open • Identity Unverified");
+                assertThat(liveBadge.getText()).isEqualTo("TLS Channel Open • Verifying Peer");
 
                 // No channel open, attempt fails: badge honestly drops.
                 onFxThread(() -> {
