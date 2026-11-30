@@ -46,11 +46,14 @@ public class AppProperties {
     public static class Discovery {
         private long intervalMs = 2000;
         private long timeoutMs = 8000;
+        private String peerPorts = "";
 
         public long getIntervalMs() { return intervalMs; }
         public void setIntervalMs(long intervalMs) { this.intervalMs = intervalMs; }
         public long getTimeoutMs() { return timeoutMs; }
         public void setTimeoutMs(long timeoutMs) { this.timeoutMs = timeoutMs; }
+        public String getPeerPorts() { return peerPorts; }
+        public void setPeerPorts(String peerPorts) { this.peerPorts = peerPorts; }
     }
 
     public static class Storage {

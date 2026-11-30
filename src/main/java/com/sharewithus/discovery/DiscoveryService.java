@@ -99,6 +99,7 @@ public class DiscoveryService implements NetworkLifecycleListener {
 
         this.localSession = session;
         this.activeProperties = properties != null ? properties : appProperties;
+        loadPeerPortsFromCsv(this.activeProperties.getDiscovery().getPeerPorts());
 
         int discoveryPort = this.activeProperties.getPorts().getDiscovery();
         long intervalMs = Math.max(50L, this.activeProperties.getDiscovery().getIntervalMs());
@@ -388,7 +389,10 @@ public class DiscoveryService implements NetworkLifecycleListener {
     }
 
     private void loadPeerPortsFromSystemProperty() {
-        String raw = System.getProperty("app.discovery.peer-ports");
+        loadPeerPortsFromCsv(System.getProperty("app.discovery.peer-ports"));
+    }
+
+    private void loadPeerPortsFromCsv(String raw) {
         if (raw == null || raw.isBlank()) {
             return;
         }
