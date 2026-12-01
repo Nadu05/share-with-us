@@ -133,6 +133,10 @@ public class PrivateChatController implements Initializable {
     @FXML
     private Label peerPresenceDot;
 
+    @FXML private javafx.scene.layout.VBox conversationPane;
+    @FXML private javafx.scene.layout.VBox noRecipientPane;
+    @FXML private javafx.scene.layout.HBox composerBox;
+
     @FXML
     private Label connectionStatusLabel;
 
@@ -261,7 +265,18 @@ public class PrivateChatController implements Initializable {
         boolean recipientChanged = !java.util.Objects.equals(recipientUserId, selectedUserId);
         recipientUserId = selectedUserId;
         lookupGeneration++; // invalidate any in-flight lookup for a previous recipient
+        boolean hasRecipient = selectedUserId != null;
         runOnFxThread(() -> {
+            if (conversationPane != null) {
+                conversationPane.setVisible(hasRecipient);
+                conversationPane.setManaged(hasRecipient);
+            }
+            if (noRecipientPane != null) {
+                noRecipientPane.setVisible(!hasRecipient);
+                noRecipientPane.setManaged(!hasRecipient);
+            }
+            // The composer stays visible in every state per design; its
+            // controls are gated by canSendPrivateTransfer()/updateActionAvailability.
             if (recipientChanged) {
                 clearSelectedFile();
                 clearConversation();

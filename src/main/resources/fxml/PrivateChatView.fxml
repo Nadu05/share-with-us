@@ -42,13 +42,17 @@
                 <Label fx:id="securityBadgeLabel"
                        text="Security Pending • Identity Unverified"
                        styleClass="private-chat-status-pending"/>
+                <Label text="TLS 1.3"
+                       style="-fx-background-color: #1E293B; -fx-text-fill: #94A3B8; -fx-border-color: #334155; -fx-border-radius: 999; -fx-background-radius: 999; -fx-border-width: 1; -fx-padding: 3 9; -fx-font-size: 10px; -fx-font-weight: bold;"/>
+                <Label text="AES-256-GCM"
+                       style="-fx-background-color: #1E293B; -fx-text-fill: #94A3B8; -fx-border-color: #334155; -fx-border-radius: 999; -fx-background-radius: 999; -fx-border-width: 1; -fx-padding: 3 9; -fx-font-size: 10px; -fx-font-weight: bold;"/>
             </HBox>
         </StackPane>
     </top>
 
     <center>
         <StackPane style="-fx-background-color: #0F172A;">
-            <VBox spacing="10.0" maxWidth="800.0">
+            <VBox fx:id="conversationPane" spacing="10.0" maxWidth="800.0" visible="false" managed="false">
                 <padding>
                     <Insets top="0.0" right="0.0" bottom="10.0" left="0.0"/>
                 </padding>
@@ -80,7 +84,7 @@
                                 <Insets top="8.0" right="4.0" bottom="8.0" left="4.0"/>
                             </padding>
                             <Label fx:id="emptyStateLabel"
-                                   text="No messages yet."
+                                   text="No messages yet — send a private message or share a file to get started."
                                    style="-fx-text-fill: #94A3B8; -fx-font-size: 13px; -fx-font-style: italic;"/>
                         </VBox>
                     </content>
@@ -124,12 +128,20 @@
                                  prefHeight="6"/>
                 </VBox>
             </VBox>
+            <!-- No-recipient empty state -->
+            <VBox fx:id="noRecipientPane" alignment="CENTER" spacing="12.0">
+                <Label text="💬" style="-fx-font-size: 48px;"/>
+                <Label text="Your Private Chats"
+                       style="-fx-font-size: 20px; -fx-font-weight: bold; -fx-text-fill: #F8FAFC;"/>
+                <Label text="Select someone from the member list to start a secure private conversation."
+                       style="-fx-font-size: 13px; -fx-text-fill: #94A3B8; -fx-wrap-text: true;"/>
+            </VBox>
         </StackPane>
     </center>
 
     <bottom>
         <StackPane style="-fx-background-color: #0F172A;">
-            <HBox alignment="CENTER" spacing="10.0" maxWidth="800.0"
+            <HBox fx:id="composerBox" alignment="CENTER" spacing="10.0" maxWidth="800.0"
                   styleClass="private-chat-composer">
                 <padding>
                     <Insets top="8.0" right="10.0" bottom="8.0" left="10.0"/>
