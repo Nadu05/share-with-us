@@ -273,7 +273,7 @@ public class JoinRequestsController {
 
     private void openPrivateDm(RoomMember member) {
         if (recipientSelection != null && shellHost != null) {
-            recipientSelection.set(member.getUserId(), member.getUsername());
+            recipientSelection.set(member.getUserId(), member.getUsername(), ShellSection.ACTIVE_ROOMS);
             shellHost.navigateTo(ShellSection.DIRECT_CHATS);
         }
     }

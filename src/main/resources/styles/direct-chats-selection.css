@@ -1,0 +1,113 @@
+.direct-chats-selection-view {
+    -fx-background-color: #0F172A;
+    -fx-font-family: "Inter", "Segoe UI", system-ui, sans-serif;
+}
+
+.direct-chats-selection-view .direct-chats-title {
+    -fx-font-size: 22px;
+    -fx-font-weight: bold;
+    -fx-text-fill: #F8FAFC;
+}
+
+.direct-chats-selection-view .direct-chats-subtitle,
+.direct-chats-selection-view .direct-chats-empty-detail {
+    -fx-font-size: 12px;
+    -fx-text-fill: #94A3B8;
+}
+
+.direct-chats-selection-view .direct-chats-search {
+    -fx-background-color: #111C31;
+    -fx-control-inner-background: #111C31;
+    -fx-text-fill: #F8FAFC;
+    -fx-prompt-text-fill: #64748B;
+    -fx-background-radius: 9px;
+    -fx-border-color: #334155;
+    -fx-border-radius: 9px;
+    -fx-border-width: 1px;
+    -fx-padding: 10px 12px;
+}
+
+.direct-chats-selection-view .direct-chats-search:focused {
+    -fx-border-color: #6366F1;
+}
+
+.direct-chats-selection-view .direct-chats-section-label {
+    -fx-font-size: 10px;
+    -fx-font-weight: bold;
+    -fx-text-fill: #94A3B8;
+}
+
+.direct-chats-selection-view .direct-chats-online-count {
+    -fx-background-color: rgba(34, 197, 94, 0.1);
+    -fx-background-radius: 999px;
+    -fx-padding: 4px 8px;
+    -fx-text-fill: #4ADE80;
+    -fx-font-size: 10px;
+    -fx-font-weight: bold;
+}
+
+.direct-chats-selection-view .direct-chats-member-scroll,
+.direct-chats-selection-view .direct-chats-member-scroll > .viewport {
+    -fx-background-color: transparent;
+    -fx-background: transparent;
+    -fx-border-color: transparent;
+    -fx-padding: 0;
+}
+
+.direct-chats-selection-view .direct-chats-member-row {
+    -fx-background-color: transparent;
+    -fx-padding: 0;
+}
+
+.direct-chats-selection-view .direct-chat-action-button {
+    -fx-background-color: #3B82F6;
+    -fx-border-color: #3B82F6;
+    -fx-border-width: 1px;
+    -fx-background-radius: 5px;
+    -fx-border-radius: 5px;
+    -fx-text-fill: #FFFFFF;
+    -fx-font-size: 11px;
+    -fx-font-weight: bold;
+    -fx-padding: 6px 12px;
+    -fx-cursor: hand;
+}
+
+.direct-chats-selection-view .direct-chat-action-button:hover {
+    -fx-background-color: #2563EB;
+    -fx-border-color: #2563EB;
+    -fx-text-fill: #FFFFFF;
+}
+
+.direct-chats-selection-view .direct-chat-member-name {
+    -fx-font-size: 12px;
+    -fx-font-weight: bold;
+    -fx-text-fill: #F8FAFC;
+}
+
+.direct-chats-selection-view .direct-chat-member-online {
+    -fx-background-color: rgba(34, 197, 94, 0.1);
+    -fx-background-radius: 999px;
+    -fx-padding: 3px 7px;
+    -fx-text-fill: #4ADE80;
+    -fx-font-size: 9px;
+    -fx-font-weight: bold;
+}
+
+.direct-chats-selection-view .direct-chats-empty-state {
+    -fx-background-color: #111C31;
+    -fx-border-color: #25334A;
+    -fx-border-radius: 12px;
+    -fx-background-radius: 12px;
+    -fx-padding: 32px;
+}
+
+.direct-chats-selection-view .direct-chats-empty-icon {
+    -fx-text-fill: #818CF8;
+    -fx-font-size: 30px;
+}
+
+.direct-chats-selection-view .direct-chats-empty-title {
+    -fx-text-fill: #E2E8F0;
+    -fx-font-size: 15px;
+    -fx-font-weight: bold;
+}

@@ -1,5 +1,6 @@
 package com.sharewithus.ui;
 
+import com.sharewithus.auth.AuthService;
 import com.sharewithus.common.ShellHost;
 import com.sharewithus.common.ShellSection;
 import com.sharewithus.config.AppProperties;
@@ -8,9 +9,13 @@ import com.sharewithus.control.RoomMember;
 import com.sharewithus.control.RoomService;
 import com.sharewithus.config.PrivateChatConfig;
 import com.sharewithus.crypto.TlsKeyStoreManager;
+import com.sharewithus.discovery.DiscoveryService;
+import com.sharewithus.discovery.PresenceService;
+import com.sharewithus.discovery.model.PeerStatus;
 import com.sharewithus.saved.SaveOutcome;
 import com.sharewithus.saved.SavedItemService;
 import com.sharewithus.transfer.PrivateChatService;
+import com.sharewithus.transfer.PrivateMessageHistoryService;
 import com.sharewithus.transfer.PeerEndpoint;
 import com.sharewithus.transfer.PeerLookupGateway;
 import javafx.scene.control.Label;
@@ -19,14 +24,14 @@ import javafx.scene.Node;
 import javafx.scene.Parent;
 import javafx.scene.control.Button;
 import javafx.scene.layout.HBox;
+import javafx.scene.layout.StackPane;
 import javafx.scene.layout.VBox;
-import javafx.stage.Stage;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
-import org.springframework.context.ApplicationContext;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 
 import java.nio.file.Files;
@@ -36,6 +41,7 @@ import java.time.Instant;
 import java.util.concurrent.CompletableFuture;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -46,6 +52,7 @@ import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -64,11 +71,15 @@ class PrivateChatViewRegistrarTest {
     /** Controllable PresenceService stub for deterministic presence tests. */
     private static final class StubPresenceService
             extends com.sharewithus.discovery.PresenceService {
-        private volatile com.sharewithus.discovery.model.PeerStatus status;
+        private final Map<String, PeerStatus> statuses = new java.util.concurrent.ConcurrentHashMap<>();
         private final CopyOnWriteArrayList<Runnable> listeners = new CopyOnWriteArrayList<>();
         StubPresenceService(AppProperties props) { super(props); }
         void setStatus(com.sharewithus.discovery.model.PeerStatus s) {
-            status = s;
+            if (s == null) {
+                statuses.clear();
+            } else {
+                statuses.put(s.userId(), s);
+            }
             listeners.forEach(Runnable::run);
         }
         int listenerCount() { return listeners.size(); }
@@ -83,7 +94,10 @@ class PrivateChatViewRegistrarTest {
             listeners.remove(listener);
         }
         @Override public java.util.Optional<com.sharewithus.discovery.model.PeerStatus> getPeerStatus(String userId) {
-            return java.util.Optional.ofNullable(status);
+            return java.util.Optional.ofNullable(statuses.get(userId));
+        }
+        @Override public java.util.List<PeerStatus> getOnlinePeers() {
+            return statuses.values().stream().filter(PeerStatus::online).toList();
         }
     }
 
@@ -93,7 +107,6 @@ class PrivateChatViewRegistrarTest {
     /** Minimal ShellHost capturing the registered view factory. */
     private static final class FakeShellHost implements ShellHost {
         final Map<ShellSection, Supplier<Parent>> views = new HashMap<>();
-        Node rightPanel;
 
         @Override public void registerView(ShellSection section, Supplier<Parent> viewFactory) {
             views.put(section, viewFactory);
@@ -101,7 +114,7 @@ class PrivateChatViewRegistrarTest {
 
         @Override public void navigateTo(ShellSection section) { }
 
-        @Override public void setRightPanel(Node node) { rightPanel = node; }
+        @Override public void setRightPanel(Node node) { }
     }
 
     private AnnotationConfigApplicationContext minimalContext() {
@@ -120,7 +133,9 @@ class PrivateChatViewRegistrarTest {
         props.getPorts().setTls(0);
 
         AnnotationConfigApplicationContext ctx = new AnnotationConfigApplicationContext();
-        ctx.register(PrivateChatConfig.class, PrivateChatController.class);
+        ctx.register(PrivateChatConfig.class,
+                PrivateChatController.class,
+                DirectChatsMemberSelectionController.class);
         ctx.getBeanFactory().registerSingleton("appProperties", props);
         ctx.getBeanFactory().registerSingleton("tlsKeyStoreManager",
                 new TlsKeyStoreManager(
@@ -170,6 +185,35 @@ class PrivateChatViewRegistrarTest {
         return (PrivateChatController) controllerRef.get();
     }
 
+    private Parent loadMainWindow(ShellViewRegistry shellViewRegistry) throws Exception {
+        AuthService authService = mock(AuthService.class);
+        when(authService.getCurrentUser()).thenReturn(Optional.empty());
+        MainWindowController controller = new MainWindowController(
+                authService,
+                new AppProperties(),
+                shellViewRegistry,
+                mock(NetworkLifecycleManager.class),
+                mock(SceneNavigator.class));
+        AtomicReference<Parent> rootRef = new AtomicReference<>();
+        onFxThread(() -> {
+            try {
+                javafx.fxml.FXMLLoader loader = new javafx.fxml.FXMLLoader(
+                        getClass().getResource("/fxml/MainWindow.fxml"));
+                loader.setControllerFactory(type -> controller);
+                rootRef.set(loader.load());
+            } catch (java.io.IOException e) {
+                throw new IllegalStateException(e);
+            }
+            return null;
+        });
+        return rootRef.get();
+    }
+
+    private static Parent mountedSection(Parent mainWindow) {
+        StackPane centerContentPane = (StackPane) mainWindow.lookup("#centerContentPane");
+        return (Parent) centerContentPane.getChildren().get(0);
+    }
+
     private static void invokeConnect(PrivateChatController controller) throws Exception {
         onFxThread(() -> {
             java.lang.reflect.Method method = PrivateChatController.class.getDeclaredMethod("handleConnect");
@@ -188,6 +232,18 @@ class PrivateChatViewRegistrarTest {
         java.lang.reflect.Field field = PrivateChatController.class.getDeclaredField(fieldName);
         field.setAccessible(true);
         return type.cast(field.get(controller));
+    }
+
+    private static void assertCanonicalDirectChatView(Parent root, String expectedRecipient) {
+        assertThat(root.getStyleClass()).contains("private-chat-view");
+        assertThat(root.getStylesheets())
+                .anyMatch(stylesheet -> stylesheet.endsWith("/styles/private-chat.css"));
+        assertThat(root.lookup("#peerNameLabel"))
+                .isInstanceOf(Label.class);
+        assertThat(((Label) root.lookup("#peerNameLabel")).getText()).isEqualTo(expectedRecipient);
+        assertThat(root.lookup("#messageInput")).isNotNull();
+        assertThat(root.lookup("#sendP2PButton")).isNotNull();
+        assertThat(root.lookup("#attachFileButton")).isNotNull();
     }
 
     private static void setControllerService(PrivateChatController controller, PrivateChatService service)
@@ -282,33 +338,170 @@ class PrivateChatViewRegistrarTest {
     }
 
     @Test
-    @DisplayName("Direct Chats final UI omits development controls and hidden file placeholder")
-    void directChats_refinedLayoutHasNoDevelopmentControls() throws Exception {
-        FakeShellHost host = new FakeShellHost();
+    @DisplayName("Direct Chats navbar opens the online member-selection screen")
+    void directChatsNavbar_opensMemberSelectionScreen() throws Exception {
+        ShellViewRegistry host = new ShellViewRegistry();
         try (AnnotationConfigApplicationContext ctx = minimalContext()) {
             new PrivateChatViewRegistrar(host, ctx);
-            Supplier<Parent> factory = host.views.get(ShellSection.DIRECT_CHATS);
+            Parent mainWindow = loadMainWindow(host);
+            host.setRightPanel(new VBox());
+            Button directChatsNavButton = (Button) mainWindow.lookup("#directChatsNavButton");
+            onFxThread(() -> {
+                directChatsNavButton.fire();
+                return null;
+            });
 
-            Parent root = onFxThread(factory::get);
-            assertThat(root.lookup("#startListenerButton")).isNull();
-            assertThat(root.lookup("#stopListenerButton")).isNull();
-            assertThat(root.lookup("#hostField")).isNull();
-            assertThat(root.lookup("#portField")).isNull();
-            assertThat(root.lookup("#connectButton")).isNull();
+            Parent root = mountedSection(mainWindow);
+            assertThat(host.getActiveSection()).isEqualTo(ShellSection.DIRECT_CHATS);
+            assertThat(host.getRightPanelNode()).isNull();
+            assertThat(mainWindow.lookup("#rightPanelContainer").isVisible()).isFalse();
+            String loadError = root.lookup(".text-muted") instanceof Label errorLabel
+                    ? errorLabel.getText() : "no load error detail";
+            assertThat(root.lookup("#directChatsSelectionRoot"))
+                    .as("Direct Chats picker failed to load: %s", loadError)
+                    .isNotNull();
+            assertThat(root.lookup("#memberSearchField")).isNotNull();
+            javafx.scene.control.ScrollPane membersScrollPane =
+                    (javafx.scene.control.ScrollPane) root.lookup("#membersScrollPane");
+            assertThat(membersScrollPane).isNotNull();
+            assertThat(membersScrollPane.getContent())
+                    .isInstanceOf(javafx.scene.layout.FlowPane.class);
+            assertThat(membersScrollPane.isFitToWidth()).isTrue();
+            assertThat(membersScrollPane.isFitToHeight()).isFalse();
+            assertThat(root.lookup("#privateChatRoot")).isNull();
             assertThat(root.getStylesheets())
-                    .anyMatch(stylesheet -> stylesheet.endsWith("/styles/private-chat.css"));
-            assertThat(root.lookup(".private-chat-feed")).isNotNull();
-            assertThat(root.lookup(".private-chat-input")).isNotNull();
+                    .anyMatch(stylesheet -> stylesheet.endsWith("/styles/direct-chats-selection.css"));
+            assertThat(((Label) root.lookup("#emptyStateTitleLabel")).getText())
+                    .isEqualTo("No users are online right now");
+        }
+    }
 
-            Node fileCard = root.lookup("#selectedFileCard");
-            assertThat(fileCard).isNotNull();
-            assertThat(fileCard.isManaged()).isFalse();
-            assertThat(fileCard.isVisible()).isFalse();
+    @Test
+    @DisplayName("online member search opens the canonical conversation and Back returns to selection")
+    void memberSelection_searchOpenConversationAndBack() throws Exception {
+        ShellViewRegistry host = new ShellViewRegistry();
+        try (AnnotationConfigApplicationContext ctx = minimalContext()) {
+            ctx.getBeanFactory().registerSingleton("shellHost", host);
+            PrivateMessageHistoryService history = mock(PrivateMessageHistoryService.class);
+            when(history.loadConversation("user-1", "peer-dave")).thenReturn(java.util.List.of());
+            ctx.getBeanFactory().registerSingleton("privateMessageHistoryService", history);
+            presenceStub.setStatus(new PeerStatus(
+                    "peer-carol", "Carol", "192.168.1.20", 5000, 5001, 8080, true, 1L));
+            presenceStub.setStatus(new PeerStatus(
+                    "peer-dave", "Dave", "192.168.1.21", 5000, 5001, 8080, true, 1L));
+            presenceStub.setStatus(new PeerStatus(
+                    "peer-offline", "Offline User", "192.168.1.22", 5000, 5001, 8080, false, 1L));
+            new PrivateChatViewRegistrar(host, ctx);
+            Parent mainWindow = loadMainWindow(host);
+            onFxThread(() -> {
+                ((Button) mainWindow.lookup("#directChatsNavButton")).fire();
+                return null;
+            });
 
-            Node badge = root.lookup("#securityBadgeLabel");
-            assertThat(badge).isInstanceOf(javafx.scene.control.Label.class);
-            assertThat(((javafx.scene.control.Label) badge).getText())
-                    .isEqualTo("Security Pending • Identity Unverified");
+            Parent picker = mountedSection(mainWindow);
+            String loadError = picker.lookup(".text-muted") instanceof Label errorLabel
+                    ? errorLabel.getText() : "none";
+            assertThat(picker.lookup("#directChatsSelectionRoot"))
+                    .as("Expected Direct Chats picker; active section=%s, mounted view=%s, detail=%s",
+                            host.getActiveSection(), picker.getClass().getName(), loadError)
+                    .isNotNull();
+            javafx.scene.control.ScrollPane membersScrollPane =
+                    (javafx.scene.control.ScrollPane) picker.lookup("#membersScrollPane");
+            javafx.scene.layout.FlowPane cards =
+                    (javafx.scene.layout.FlowPane) membersScrollPane.getContent();
+            assertThat(cards.getAlignment()).isEqualTo(javafx.geometry.Pos.TOP_LEFT);
+            assertThat(cards.getHgap()).isEqualTo(24.0);
+            assertThat(cards.getVgap()).isEqualTo(24.0);
+            assertThat(cards.getChildren()).hasSize(2);
+            // onlineCountLabel was removed from the picker UI; count display is optional.
+            assertThat(picker.lookup("#onlineCountLabel")).isNull();
+
+            presenceStub.setStatus(new PeerStatus(
+                    "peer-dave", "Dave", "192.168.1.21", 5000, 5001, 8080, false, 2L));
+            onFxThread(() -> null);
+            assertThat(cards.getChildren()).hasSize(1);
+            presenceStub.setStatus(new PeerStatus(
+                    "peer-dave", "Dave", "192.168.1.21", 5000, 5001, 8080, true, 3L));
+            onFxThread(() -> null);
+            assertThat(cards.getChildren()).hasSize(2);
+
+            javafx.scene.control.TextField search =
+                    (javafx.scene.control.TextField) picker.lookup("#memberSearchField");
+            onFxThread(() -> {
+                search.setText("dav");
+                return null;
+            });
+            assertThat(cards.getChildren()).hasSize(1);
+            VBox daveEntry = (VBox) cards.getChildren().get(0);
+            assertThat(daveEntry.getChildren().get(0)).isInstanceOf(StackPane.class);
+            StackPane avatar = (StackPane) daveEntry.getChildren().get(0);
+            assertThat(((javafx.scene.shape.Circle) avatar.getChildren().get(0)).getFill())
+                    .isEqualTo(javafx.scene.paint.Color.web("#312E81"));
+            javafx.scene.shape.SVGPath userIcon = (javafx.scene.shape.SVGPath) avatar.getChildren()
+                    .stream()
+                    .filter(javafx.scene.shape.SVGPath.class::isInstance)
+                    .findFirst()
+                    .orElseThrow();
+            assertThat(userIcon.getFill())
+                    .isEqualTo(javafx.scene.paint.Color.web("#C7D2FE"));
+            assertThat(((Label) daveEntry.getChildren().get(1)).getText()).isEqualTo("Dave");
+            Button directChatButton = (Button) daveEntry.getChildren().get(2);
+            assertThat(directChatButton.getText()).isEqualTo("Start Chat");
+            assertThat(directChatButton.getAccessibleText()).contains("Dave");
+            assertThat(directChatButton.getStyleClass()).contains("direct-chat-action-button");
+            onFxThread(() -> {
+                directChatButton.fire();
+                return null;
+            });
+
+            Parent conversation = mountedSection(mainWindow);
+            assertCanonicalDirectChatView(conversation, "Dave");
+            assertThat(conversation.lookup("#conversationPane").isVisible()).isTrue();
+            assertThat(((Label) conversation.lookup("#peerEndpointLabel")).getText())
+                    .isEqualTo("Endpoint: 192.168.1.21:5001");
+            verify(history, timeout(2000)).loadConversation("user-1", "peer-dave");
+
+            Button back = (Button) conversation.lookup("#backToMembersButton");
+            assertThat(back.isVisible()).isTrue();
+            onFxThread(() -> {
+                back.fire();
+                return null;
+            });
+            Parent returned = mountedSection(mainWindow);
+            assertThat(returned.lookup("#directChatsSelectionRoot")).isNotNull();
+            javafx.scene.control.ScrollPane returnedScroll =
+                    (javafx.scene.control.ScrollPane) returned.lookup("#membersScrollPane");
+            assertThat(((javafx.scene.layout.FlowPane) returnedScroll.getContent())
+                    .getChildren()).hasSize(2);
+        }
+    }
+
+    @Test
+    @DisplayName("active chat security notice reflects TLS lifecycle without overstating verification")
+    void securityNoticeTracksTlsLifecycle() throws Exception {
+        try (AnnotationConfigApplicationContext ctx = minimalContext()) {
+            PrivateChatController controller = loadPrivateChatController(ctx);
+            javafx.scene.layout.HBox banner =
+                    controllerField(controller, "secureConnectionBanner", javafx.scene.layout.HBox.class);
+            Label title = controllerLabel(controller, "secureConnectionTitle");
+            Label detail = controllerLabel(controller, "secureConnectionDetail");
+
+            assertThat(banner.isVisible()).isFalse();
+            onFxThread(() -> {
+                controller.setTlsStatus("open");
+                return null;
+            });
+            assertThat(banner.isVisible()).isTrue();
+            assertThat(title.getText()).contains("verifying recipient");
+            assertThat(detail.getText()).contains("Confirm the recipient certificate");
+            assertThat(title.getText()).doesNotContain("Verified");
+
+            onFxThread(() -> {
+                controller.setTlsStatus("closed");
+                return null;
+            });
+            assertThat(banner.isVisible()).isFalse();
+            controller.dispose();
         }
     }
 
@@ -427,6 +620,29 @@ class PrivateChatViewRegistrarTest {
             endpointField.setAccessible(true);
             javafx.scene.control.Label endpointLabel =
                     (javafx.scene.control.Label) endpointField.get(controller);
+            javafx.scene.control.Label peerPresenceDot =
+                    controllerLabel(controller, "peerPresenceDot");
+            javafx.scene.control.Label peerName =
+                    controllerLabel(controller, "peerNameLabel");
+            javafx.scene.control.Label peerAvatar =
+                    controllerLabel(controller, "peerAvatarLabel");
+            javafx.scene.layout.HBox recipientHeader =
+                    (javafx.scene.layout.HBox) rootRef.get().lookup(".private-chat-recipient");
+            Label connectionStatusLabel = controllerLabel(controller, "connectionStatusLabel");
+            Label securityBadgeLabel = controllerLabel(controller, "securityBadgeLabel");
+            javafx.scene.layout.VBox recipientDetails =
+                    (javafx.scene.layout.VBox) recipientHeader.getChildren().get(1);
+            javafx.scene.layout.HBox recipientIdentity =
+                    (javafx.scene.layout.HBox) recipientDetails.getChildren().get(0);
+            assertThat(recipientHeader.getChildren().indexOf(peerAvatar))
+                    .isLessThan(recipientHeader.getChildren().indexOf(recipientDetails));
+            assertThat(recipientIdentity.getChildren().indexOf(peerPresenceDot))
+                    .isLessThan(recipientIdentity.getChildren().indexOf(peerName));
+            assertThat(recipientHeader.lookup("#connectionStatusLabel"))
+                    .isSameAs(connectionStatusLabel);
+            assertThat(recipientHeader.lookup("#presenceLabel")).isSameAs(presenceLabel);
+            assertThat(recipientHeader.lookup("#securityBadgeLabel")).isSameAs(securityBadgeLabel);
+            assertThat(rootRef.get().lookup("#peerPresenceStatusLabel")).isNull();
             java.util.concurrent.atomic.AtomicBoolean uiUpdatesOnFxThread =
                     new java.util.concurrent.atomic.AtomicBoolean(true);
             presenceLabel.textProperty().addListener((observable, oldText, newText) ->
@@ -435,8 +651,13 @@ class PrivateChatViewRegistrarTest {
             // No recipient yet — honest placeholder, never a fabricated endpoint.
             onFxThread(() -> { controller.setRecipient(null, null); return null; });
             assertThat(presenceLabel.getText()).isEqualTo("Presence: none selected");
+            assertThat(connectionStatusLabel.getText()).isEqualTo("Waiting for recipient");
             assertThat(endpointLabel.getText()).isEqualTo("Endpoint: unavailable")
                     .doesNotContain("IP:5001");
+            assertThat(endpointLabel.isVisible()).isFalse();
+            assertThat(endpointLabel.isManaged()).isFalse();
+            assertThat(controllerLabel(controller, "composerPresenceBadge").getText())
+                    .isEqualTo("NO RECIPIENT");
 
             // Online peer: presence reflects discovery only.
             presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
@@ -444,7 +665,13 @@ class PrivateChatViewRegistrarTest {
             onFxThread(() -> { controller.setRecipient("peer-1", "Alice"); return null; });
             assertThat(presenceLabel.getText()).contains("online");
             assertThat(presenceLabel.getText()).contains("not a verified connection");
+            assertThat(connectionStatusLabel.getText()).isEqualTo("Recipient selected");
             assertThat(endpointLabel.getText()).isEqualTo("Endpoint: 192.168.1.10:5001");
+            assertThat(endpointLabel.isVisible()).isTrue();
+            assertThat(endpointLabel.isManaged()).isTrue();
+            assertThat(controllerLabel(controller, "composerPresenceBadge").getText())
+                    .isEqualTo("PEER ONLINE");
+            assertThat(controllerLabel(controller, "peerAvatarLabel").getText()).isEqualTo("A");
             assertThat(presenceStub.listenerCount()).isEqualTo(1);
 
             PrivateChatService service = mock(PrivateChatService.class);
@@ -468,6 +695,18 @@ class PrivateChatViewRegistrarTest {
                 return null;
             });
             assertThat(endpointLabel.getText()).isEqualTo("Endpoint: 192.168.1.10:5001");
+            onFxThread(() -> {
+                listenerCaptor.getValue().onPeerIdentityVerified(socket, "another-peer", "fingerprint");
+                return null;
+            });
+            assertThat(controllerLabel(controller, "securityBadgeLabel").getText())
+                    .contains("Verifying Peer");
+            onFxThread(() -> {
+                listenerCaptor.getValue().onPeerIdentityVerified(socket, "peer-1", "fingerprint");
+                return null;
+            });
+            assertThat(controllerLabel(controller, "securityBadgeLabel").getText())
+                    .isEqualTo("TLS + Peer Certificate Pinned");
 
             // Listener notifications arrive from the discovery thread and update controls on FX.
             presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
@@ -475,6 +714,10 @@ class PrivateChatViewRegistrarTest {
             onFxThread(() -> null);
             assertThat(presenceLabel.getText()).isEqualTo("Presence: offline");
             assertThat(endpointLabel.getText()).isEqualTo("Endpoint: unavailable");
+            assertThat(endpointLabel.isVisible()).isFalse();
+            assertThat(endpointLabel.isManaged()).isFalse();
+            assertThat(controllerLabel(controller, "composerPresenceBadge").getText())
+                    .isEqualTo("PEER OFFLINE");
 
             // An online flag cannot expose an invalid endpoint.
             presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
@@ -488,12 +731,17 @@ class PrivateChatViewRegistrarTest {
             onFxThread(() -> null);
             assertThat(presenceLabel.getText()).isEqualTo("Presence: unavailable");
             assertThat(endpointLabel.getText()).isEqualTo("Endpoint: unavailable");
+            assertThat(controllerLabel(controller, "composerPresenceBadge").getText())
+                    .isEqualTo("PRESENCE UNAVAILABLE");
             presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
                     "peer-1", "Alice", "192.168.1.10", 5000, 5001, 8080, true, 4L));
             onFxThread(() -> null);
             onFxThread(() -> { controller.setRecipient("peer-2", "Bob"); return null; });
             assertThat(presenceLabel.getText()).isEqualTo("Presence: unavailable");
             assertThat(endpointLabel.getText()).isEqualTo("Endpoint: unavailable");
+            Label securityBadge = controllerLabel(controller, "securityBadgeLabel");
+            assertThat(securityBadge.getText()).isEqualTo("Security Pending • Identity Unverified");
+            assertThat(securityBadge.getStyleClass()).contains("private-chat-status-pending");
             assertThat(uiUpdatesOnFxThread).isTrue();
 
             // Detaching the view removes its listener without stopping the shared service.
@@ -503,6 +751,43 @@ class PrivateChatViewRegistrarTest {
                 return null;
             });
             assertThat(presenceStub.listenerCount()).isZero();
+        }
+    }
+
+    @Test
+    @DisplayName("Send P2P requires a pinned identity; unverified online peers get Verify Peer")
+    void sendRequiresPinnedPeerIdentity() throws Exception {
+        try (AnnotationConfigApplicationContext ctx = minimalContext()) {
+            PrivateChatController controller = loadPrivateChatController(ctx);
+            PrivateChatService service = mock(PrivateChatService.class);
+            when(service.isRunning()).thenReturn(true);
+            when(service.hasPinnedPeerIdentity("peer-secure")).thenReturn(false);
+            setControllerService(controller, service);
+            presenceStub.setStatus(new PeerStatus(
+                    "peer-secure", "Alice", "192.168.1.40", 5000, 5001, 8080, true, 1L));
+
+            onFxThread(() -> {
+                controller.setRecipient("peer-secure", "Alice");
+                return null;
+            });
+
+            Button sendButton = controllerField(controller, "sendP2PButton", Button.class);
+            Button verifyButton = controllerField(controller, "verifyPeerButton", Button.class);
+            assertThat(sendButton.isVisible()).isFalse();
+            assertThat(sendButton.isDisabled()).isTrue();
+            assertThat(verifyButton.isVisible()).isTrue();
+            assertThat(verifyButton.isDisabled()).isFalse();
+
+            when(service.hasPinnedPeerIdentity("peer-secure")).thenReturn(true);
+            onFxThread(() -> {
+                controller.setRecipient("peer-secure", "Alice");
+                return null;
+            });
+
+            assertThat(sendButton.isVisible()).isTrue();
+            assertThat(sendButton.isDisabled()).isFalse();
+            assertThat(verifyButton.isVisible()).isFalse();
+            controller.dispose();
         }
     }
 
@@ -549,16 +834,24 @@ class PrivateChatViewRegistrarTest {
             ArgumentCaptor<PrivateChatService.StatusListener> listenerCaptor =
                     ArgumentCaptor.forClass(PrivateChatService.StatusListener.class);
             verify(service).setStatusListener(listenerCaptor.capture());
+            javax.net.ssl.SSLSocket verifiedSocket = mock(javax.net.ssl.SSLSocket.class);
+            onFxThread(() -> {
+                controller.setRecipient("peer-1", "Alice");
+                listenerCaptor.getValue().onPeerIdentityVerified(
+                        verifiedSocket, "peer-1", "fingerprint");
+                return null;
+            });
             CountDownLatch statusUpdated = awaitLabelText(
                     controllerLabel(controller, "connectionStatusLabel"), "saved to the Saved Area");
 
             Thread worker = new Thread(() -> listenerCaptor.getValue()
-                    .onPrivateFileReceived(null, new PrivateChatService.ReceivedFileSummary(
+                    .onPrivateFileReceived(verifiedSocket, new PrivateChatService.ReceivedFileSummary(
                             publishedPath, "received-private.txt", sha256, transferId)));
             worker.start();
             worker.join(5000);
             assertThat(worker.isAlive()).isFalse();
             assertThat(statusUpdated.await(5, TimeUnit.SECONDS)).isTrue();
+            onFxThread(() -> null);
 
             assertThat(savedUserId.get()).isEqualTo("user-1");
             assertThat(sourceItemId.get()).isEqualTo(transferId);
@@ -570,6 +863,13 @@ class PrivateChatViewRegistrarTest {
             assertThat(originalTimestamp.get()).isNotNull();
             assertThat(controllerLabel(controller, "connectionStatusLabel").getText())
                     .contains("Private file saved to the Saved Area");
+            VBox messages = controllerField(controller, "messagesContainer", VBox.class);
+            VBox fileCard = (VBox) messages.lookup(".private-chat-file-message");
+            assertThat(fileCard).isNotNull();
+            HBox fileHeading = (HBox) fileCard.getChildren().get(0);
+            assertThat(((Label) fileHeading.getChildren().get(2)).getText()).isEqualTo("● SHA-256 OK");
+            assertThat(((Label) fileCard.getChildren().get(2)).getText())
+                    .isEqualTo("Transfer complete · File integrity verified");
             controller.dispose();
         }
     }
@@ -605,6 +905,7 @@ class PrivateChatViewRegistrarTest {
             assertThat(lookupRanOnFxThread).isFalse();
             assertThat(controllerLabel(controller, "peerEndpointLabel").getText())
                     .isEqualTo("Endpoint: 10.20.30.40:5001");
+            assertThat(controllerLabel(controller, "peerEndpointLabel").isVisible()).isTrue();
             javafx.scene.control.Button sendButton =
                     (javafx.scene.control.Button) controllerField(
                             controller, "privateChatRoot", Parent.class).lookup("#sendP2PButton");
@@ -1040,6 +1341,119 @@ class PrivateChatViewRegistrarTest {
 
             // Consumed: a second load without a new selection shows default.
             assertThat(recipientSelection.consume()).isNull();
+        }
+    }
+
+    @Test
+    @DisplayName("Room member DM loads the canonical Direct Chats view and removes the room sidebar")
+    void roomMemberDmLoadsCanonicalDirectChatView() throws Exception {
+        ShellViewRegistry host = new ShellViewRegistry();
+        try (AnnotationConfigApplicationContext ctx = minimalContext()) {
+            new PrivateChatViewRegistrar(host, ctx);
+            Parent mainWindow = loadMainWindow(host);
+            PrivateMessageHistoryService history = mock(PrivateMessageHistoryService.class);
+            when(history.loadConversation("user-1", "peer-9")).thenReturn(java.util.List.of());
+            ctx.getBeanFactory().registerSingleton("privateMessageHistoryService", history);
+            JoinRequestsController membersController = new JoinRequestsController(
+                    mock(RoomService.class), null, null, recipientSelection, host);
+            Room room = new Room(
+                    "room-1", "Test Room", "ABC123", "host-id", "Host",
+                    "127.0.0.1", 5000, 20, Instant.now());
+            RoomMember recipient = new RoomMember(
+                    "member-1", "room-1", "peer-9", "Carol",
+                    "127.0.0.1", 5001, Instant.now());
+            host.setRightPanel(new VBox());
+            java.lang.reflect.Method buildMemberRow = JoinRequestsController.class.getDeclaredMethod(
+                    "buildMemberRow", Room.class, RoomMember.class, String.class, boolean.class);
+            buildMemberRow.setAccessible(true);
+
+            VBox row = onFxThread(() -> (VBox) buildMemberRow.invoke(
+                    membersController, room, recipient, "local-user", false));
+            Button privateDmButton = (Button) ((HBox) row.getChildren().get(1)).getChildren().get(0);
+            onFxThread(() -> {
+                privateDmButton.fire();
+                return null;
+            });
+
+            assertThat(host.getActiveSection()).isEqualTo(ShellSection.DIRECT_CHATS);
+            Parent root = mountedSection(mainWindow);
+            assertThat(host.getRightPanelNode()).isNull();
+            assertThat(mainWindow.lookup("#rightPanelContainer").isVisible()).isFalse();
+            assertCanonicalDirectChatView(root, "Carol");
+            verify(history, timeout(2000)).loadConversation("user-1", "peer-9");
+            Button backToRoom = (Button) root.lookup("#backToMembersButton");
+            assertThat(backToRoom.isVisible()).isTrue();
+            onFxThread(() -> {
+                backToRoom.fire();
+                return null;
+            });
+            assertThat(host.getActiveSection()).isEqualTo(ShellSection.ACTIVE_ROOMS);
+
+            when(history.loadConversation("user-1", "peer-10")).thenReturn(java.util.List.of());
+            recipientSelection.set("peer-10", "Dave");
+            onFxThread(() -> {
+                host.navigateTo(ShellSection.DIRECT_CHATS);
+                return null;
+            });
+            Parent switchedRoot = mountedSection(mainWindow);
+            assertThat(switchedRoot).isNotSameAs(root);
+            assertCanonicalDirectChatView(switchedRoot, "Dave");
+            verify(history, timeout(2000)).loadConversation("user-1", "peer-10");
+        }
+    }
+
+    @Test
+    @DisplayName("Discovery DM loads the canonical Direct Chats view with the selected recipient")
+    @SuppressWarnings("unchecked")
+    void discoveryDmLoadsCanonicalDirectChatView() throws Exception {
+        ShellViewRegistry host = new ShellViewRegistry();
+        try (AnnotationConfigApplicationContext ctx = minimalContext()) {
+            new PrivateChatViewRegistrar(host, ctx);
+            Parent mainWindow = loadMainWindow(host);
+            PrivateMessageHistoryService history = mock(PrivateMessageHistoryService.class);
+            when(history.loadConversation("user-1", "peer-9")).thenReturn(java.util.List.of());
+            ctx.getBeanFactory().registerSingleton("privateMessageHistoryService", history);
+            ObjectProvider<PrivateChatRecipientSelection> selectionProvider =
+                    (ObjectProvider<PrivateChatRecipientSelection>) mock(ObjectProvider.class);
+            ObjectProvider<ShellHost> shellHostProvider =
+                    (ObjectProvider<ShellHost>) mock(ObjectProvider.class);
+            when(selectionProvider.getIfAvailable()).thenReturn(recipientSelection);
+            when(shellHostProvider.getIfAvailable()).thenReturn(host);
+            host.setRightPanel(new VBox());
+
+            DiscoveryController discoveryController =
+                    new DiscoveryController(
+                            mock(PresenceService.class),
+                            mock(DiscoveryService.class),
+                            new AppProperties(),
+                            null,
+                            selectionProvider,
+                            shellHostProvider);
+            java.lang.reflect.Method buildPeerRow =
+                    DiscoveryController.class.getDeclaredMethod("buildPeerRow", PeerStatus.class);
+            buildPeerRow.setAccessible(true);
+            HBox peerRow = onFxThread(() -> (HBox) buildPeerRow.invoke(
+                    discoveryController,
+                    new PeerStatus("peer-9", "Carol", "192.168.1.20", 5000, 5001, 8080, true, 1L)));
+            Button dmButton = (Button) peerRow.getChildren().get(3);
+            onFxThread(() -> {
+                dmButton.fire();
+                return null;
+            });
+
+            assertThat(host.getActiveSection()).isEqualTo(ShellSection.DIRECT_CHATS);
+            Parent root = mountedSection(mainWindow);
+            assertThat(host.getRightPanelNode()).isNull();
+            assertThat(mainWindow.lookup("#rightPanelContainer").isVisible()).isFalse();
+            assertCanonicalDirectChatView(root, "Carol");
+            verify(history, timeout(2000)).loadConversation("user-1", "peer-9");
+            Button backToDiscovery = (Button) root.lookup("#backToMembersButton");
+            assertThat(backToDiscovery.isVisible()).isTrue();
+            onFxThread(() -> {
+                backToDiscovery.fire();
+                return null;
+            });
+            assertThat(host.getActiveSection()).isEqualTo(ShellSection.DISCOVERY);
         }
     }
 }

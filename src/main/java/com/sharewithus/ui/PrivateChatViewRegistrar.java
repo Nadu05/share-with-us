@@ -11,32 +11,63 @@ import java.io.IOException;
 import java.util.Objects;
 
 /**
- * Registers Member 4's Direct P2P Private Chat view (Screen: Direct Chats)
- * into the MainWindow shell via {@link ShellHost}.
+ * Registers the Direct Chats member picker and the single canonical private
+ * conversation view into the MainWindow shell via {@link ShellHost}.
  *
- * The view is loaded lazily through the registered supplier — constructing
+ * The views are loaded lazily through the registered supplier — constructing
  * this registrar does not instantiate {@code PrivateChatService}, generate
- * the PKCS12 keystore, or bind TCP 5001. Those only occur if the user later
- * presses Start Listener or Connect inside the view.
+ * the PKCS12 keystore, or bind TCP 5001. The authenticated network lifecycle
+ * owns startup of the private transfer service.
  */
 @Component
 public class PrivateChatViewRegistrar {
 
     private static final String PRIVATE_CHAT_FXML = "/fxml/PrivateChatView.fxml";
+    private static final String MEMBER_SELECTION_FXML =
+            "/fxml/DirectChatsMemberSelectionView.fxml";
 
     public PrivateChatViewRegistrar(ShellHost shellHost, ApplicationContext applicationContext) {
-        shellHost.registerView(ShellSection.DIRECT_CHATS, () -> loadPrivateChatView(applicationContext));
+        shellHost.registerView(ShellSection.DIRECT_CHATS, () -> {
+            shellHost.clearRightPanel();
+            PrivateChatRecipientSelection selection =
+                    applicationContext.getBeanProvider(PrivateChatRecipientSelection.class).getIfAvailable();
+            PrivateChatRecipientSelection.PendingNavigation pending =
+                    selection == null ? null : selection.consumeNavigation();
+            if (pending == null || pending.selection() == null
+                    || pending.selection().userId() == null
+                    || pending.selection().userId().isBlank()) {
+                return loadView(applicationContext, MEMBER_SELECTION_FXML);
+            }
+
+            FXMLLoader loader = createLoader(applicationContext, PRIVATE_CHAT_FXML);
+            try {
+                Parent conversation = loader.load();
+                PrivateChatController controller = loader.getController();
+                controller.setBackAction(() -> shellHost.navigateTo(pending.returnSection()));
+                controller.setRecipient(
+                        pending.selection().userId(),
+                        pending.selection().displayName());
+                return conversation;
+            } catch (IOException ex) {
+                throw new IllegalStateException("Failed to load Private Chat view: "
+                        + PRIVATE_CHAT_FXML, ex);
+            }
+        });
     }
 
-    private static Parent loadPrivateChatView(ApplicationContext applicationContext) {
+    private static Parent loadView(ApplicationContext applicationContext, String resource) {
         try {
-            FXMLLoader loader = new FXMLLoader(Objects.requireNonNull(
-                    PrivateChatViewRegistrar.class.getResource(PRIVATE_CHAT_FXML),
-                    "Missing FXML resource: " + PRIVATE_CHAT_FXML));
-            loader.setControllerFactory(applicationContext::getBean);
-            return loader.load();
+            return createLoader(applicationContext, resource).load();
         } catch (IOException ex) {
-            throw new IllegalStateException("Failed to load Private Chat view: " + PRIVATE_CHAT_FXML, ex);
+            throw new IllegalStateException("Failed to load Direct Chats view: " + resource, ex);
         }
+    }
+
+    private static FXMLLoader createLoader(ApplicationContext applicationContext, String resource) {
+        FXMLLoader loader = new FXMLLoader(Objects.requireNonNull(
+                PrivateChatViewRegistrar.class.getResource(resource),
+                "Missing FXML resource: " + resource));
+        loader.setControllerFactory(applicationContext::getBean);
+        return loader;
     }
 }
