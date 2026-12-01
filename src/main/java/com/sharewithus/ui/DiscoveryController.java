@@ -295,7 +295,7 @@ public class DiscoveryController {
         PrivateChatRecipientSelection selection = recipientSelectionProvider.getIfAvailable();
         ShellHost shellHost = shellHostProvider.getIfAvailable();
         if (selection != null && shellHost != null) {
-            selection.set(peer.userId(), peer.username());
+            selection.set(peer.userId(), peer.username(), ShellSection.DISCOVERY);
             shellHost.navigateTo(ShellSection.DIRECT_CHATS);
         } else {
             showFeedback("Direct chat target ready: " + peer.username() + " (" + peer.ip() + ":" + peer.tlsPort() + ")");

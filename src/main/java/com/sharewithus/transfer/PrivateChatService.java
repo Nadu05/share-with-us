@@ -412,6 +412,90 @@ public class PrivateChatService {
         return peer.getPort();
     }
 
+    /**
+     * Returns whether a certificate fingerprint is already pinned for the
+     * specified peer. This does not imply that a TLS connection is open.
+     */
+    public boolean hasPinnedPeerIdentity(String userId) {
+        return userId != null && !userId.isBlank()
+                && peerTrustStore.findFingerprint(userId).isPresent();
+    }
+
+    /**
+     * Resolves the peer and performs TLS certificate verification without
+     * sending a message, file, or session key.
+     */
+    public CompletableFuture<Void> verifyPeerIdentity(String recipientUserId) {
+        if (!running) {
+            return CompletableFuture.failedFuture(
+                    new IllegalStateException("PrivateChatService is not running"));
+        }
+        if (recipientUserId == null || recipientUserId.isBlank()
+                || recipientUserId.getBytes(StandardCharsets.UTF_8).length
+                        > PrivateFrameCodec.MAX_SENDER_ID_BYTES) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("Invalid recipient user ID"));
+        }
+        if (peerLookupGateway == null) {
+            return CompletableFuture.failedFuture(
+                    new IllegalStateException("Peer lookup service is unavailable"));
+        }
+
+        ExecutorService executor = outboundExecutor;
+        if (executor == null || executor.isShutdown()) {
+            return CompletableFuture.failedFuture(
+                    new IllegalStateException("PrivateChatService outbound worker is unavailable"));
+        }
+
+        String normalizedRecipient = recipientUserId.trim();
+        CompletableFuture<Void> completion = new CompletableFuture<>();
+        try {
+            executor.execute(() -> {
+                SSLSocket socket = null;
+                Throwable failure = null;
+                try {
+                    CompletableFuture<PeerEndpoint> lookup =
+                            peerLookupGateway.lookup(normalizedRecipient);
+                    if (lookup == null) {
+                        throw new IllegalStateException("Peer lookup returned no result");
+                    }
+                    PeerEndpoint endpoint = lookup.get(5, TimeUnit.SECONDS);
+                    if (endpoint == null || !endpoint.isPlausible()) {
+                        throw new IllegalStateException("Peer lookup returned an invalid endpoint");
+                    }
+                    socket = connectToPeer(endpoint.host().trim(), endpoint.tlsPort());
+                    verifyPeerIdentity(socket, normalizedRecipient);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    failure = new IOException("Peer identity verification was interrupted", e);
+                } catch (ExecutionException e) {
+                    failure = e.getCause() == null ? e : e.getCause();
+                } catch (TimeoutException e) {
+                    failure = new TimeoutException("Peer lookup timed out");
+                } catch (IOException | RuntimeException e) {
+                    failure = e;
+                } finally {
+                    if (socket != null) {
+                        ConnectionState state = connections.get(socket);
+                        if (state != null) {
+                            cleanupConnection(state);
+                        } else {
+                            closeQuietly(socket);
+                        }
+                    }
+                }
+
+                if (failure == null) {
+                    completion.complete(null);
+                } else {
+                    completion.completeExceptionally(failure);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            completion.completeExceptionally(e);
+        }
+        return completion;
+    }
+
     /** Number of tracked connection states (visible for tests/diagnostics). */
     int activeConnectionCount() {
         return connections.size();

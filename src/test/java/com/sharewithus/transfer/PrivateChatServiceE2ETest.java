@@ -155,6 +155,19 @@ class PrivateChatServiceE2ETest {
     }
 
     @Test
+    void verifiesAndPinsPeerIdentityWithoutSendingPrivateData() throws Exception {
+        assertThat(alice.hasPinnedPeerIdentity("bob-id")).isFalse();
+
+        alice.verifyPeerIdentity("bob-id").get(10, TimeUnit.SECONDS);
+
+        assertThat(alice.hasPinnedPeerIdentity("bob-id")).isTrue();
+        assertThat(aliceTrust.findFingerprint("bob-id")).isPresent();
+        assertThat(bobTrust.findFingerprint("alice-id")).isEmpty();
+        assertThat(lookupCalls).hasValue(1);
+        assertThat(textReceived.getCount()).isEqualTo(1);
+    }
+
+    @Test
     void twoPeersExchangeTextFileEmptyFileAndDuplicateFilename() throws Exception {
         assertThat(alice.getPort()).isPositive();
         assertThat(bob.getPort()).isPositive();

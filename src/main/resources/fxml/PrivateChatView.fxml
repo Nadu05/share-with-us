@@ -26,47 +26,80 @@
 
     <top>
         <StackPane style="-fx-background-color: #0F172A;">
-            <HBox alignment="CENTER_LEFT" spacing="14.0" maxWidth="800.0">
+            <VBox spacing="12.0" maxWidth="Infinity" StackPane.alignment="TOP_LEFT" styleClass="private-chat-header">
                 <padding>
                     <Insets top="12.0" right="0.0" bottom="12.0" left="0.0"/>
                 </padding>
-                <VBox spacing="2.0">
-                    <Label fx:id="peerNameLabel"
-                           text="Private Conversation"
-                           style="-fx-font-size: 18px; -fx-font-weight: bold; -fx-text-fill: #F8FAFC;"/>
+                <HBox alignment="CENTER_LEFT" spacing="14.0">
+                    <Button fx:id="backToMembersButton"
+                            text="‹"
+                            onAction="#handleBackToMembers"
+                            styleClass="private-chat-back-button"/>
+                    <VBox spacing="2.0">
+                        <Label text="Private conversation" styleClass="private-chat-page-title"/>
+                        <Label text="Direct peer-to-peer communication"
+                               styleClass="private-chat-page-subtitle"/>
+                    </VBox>
+                    <Region HBox.hgrow="ALWAYS"/>
+                    <Label text="DIRECT P2P" styleClass="private-chat-mode-badge"/>
+                </HBox>
+                <HBox alignment="CENTER_LEFT" spacing="12.0" styleClass="private-chat-recipient">
+                    <Label fx:id="peerAvatarLabel" text="?" styleClass="private-chat-avatar"/>
+                    <VBox spacing="5.0" HBox.hgrow="ALWAYS">
+                        <HBox alignment="CENTER_LEFT" spacing="7.0">
+                            <Label fx:id="peerPresenceDot" text="●"
+                                   style="-fx-text-fill: #64748B; -fx-font-size: 10px;"/>
+                            <Label fx:id="peerNameLabel"
+                                   text="Private Conversation"
+                                   styleClass="private-chat-recipient-name"/>
+                        </HBox>
+                        <HBox alignment="CENTER_LEFT" spacing="10.0">
+                            <Label fx:id="connectionStatusLabel"
+                                   text="Waiting for recipient"
+                                   styleClass="private-chat-recipient-connection"/>
+                            <Region HBox.hgrow="ALWAYS"/>
+                            <Label fx:id="presenceLabel"
+                                   text="Presence: none selected"
+                                   style="-fx-text-fill: #94A3B8; -fx-font-size: 11px;"/>
+                        </HBox>
+                    </VBox>
                     <Label fx:id="peerEndpointLabel"
                            text="Endpoint: unavailable"
-                           style="-fx-text-fill: #94A3B8; -fx-font-size: 11px;"/>
-                </VBox>
-                <Region HBox.hgrow="ALWAYS"/>
-                <Label fx:id="securityBadgeLabel"
-                       text="Security Pending • Identity Unverified"
-                       styleClass="private-chat-status-pending"/>
-                <Label text="TLS 1.3"
-                       style="-fx-background-color: #1E293B; -fx-text-fill: #94A3B8; -fx-border-color: #334155; -fx-border-radius: 999; -fx-background-radius: 999; -fx-border-width: 1; -fx-padding: 3 9; -fx-font-size: 10px; -fx-font-weight: bold;"/>
-                <Label text="AES-256-GCM"
-                       style="-fx-background-color: #1E293B; -fx-text-fill: #94A3B8; -fx-border-color: #334155; -fx-border-radius: 999; -fx-background-radius: 999; -fx-border-width: 1; -fx-padding: 3 9; -fx-font-size: 10px; -fx-font-weight: bold;"/>
-            </HBox>
+                           styleClass="private-chat-endpoint"
+                           visible="false" managed="false"/>
+                    <Region HBox.hgrow="ALWAYS"/>
+                    <Label fx:id="securityBadgeLabel"
+                           text="Security Pending • Identity Unverified"
+                           styleClass="private-chat-status-pending"/>
+                </HBox>
+            </VBox>
         </StackPane>
     </top>
 
     <center>
         <StackPane style="-fx-background-color: #0F172A;">
-            <VBox fx:id="conversationPane" spacing="10.0" maxWidth="800.0" visible="false" managed="false">
+            <VBox fx:id="conversationPane" spacing="10.0" maxWidth="800.0"
+                  StackPane.alignment="TOP_CENTER" visible="false" managed="false">
                 <padding>
                     <Insets top="0.0" right="0.0" bottom="10.0" left="0.0"/>
                 </padding>
-                <HBox alignment="CENTER_LEFT" spacing="8.0">
-                    <Label fx:id="peerPresenceDot"
-                           text="●"
-                           style="-fx-text-fill: #64748B; -fx-font-size: 8px;"/>
-                    <Label fx:id="connectionStatusLabel"
-                           text="Waiting for recipient"
-                           style="-fx-text-fill: #94A3B8; -fx-font-size: 11px;"/>
-                    <Region HBox.hgrow="ALWAYS"/>
-                    <Label fx:id="presenceLabel"
-                           text="Presence: none selected"
-                           style="-fx-text-fill: #94A3B8; -fx-font-size: 11px;"/>
+                <HBox fx:id="secureConnectionBanner"
+                      alignment="CENTER_LEFT"
+                      spacing="10.0"
+                      visible="false"
+                      managed="false"
+                      styleClass="private-chat-security-banner">
+                    <Label fx:id="secureConnectionIcon" text="✓"
+                           styleClass="private-chat-security-icon"/>
+                    <VBox spacing="2.0">
+                        <Label fx:id="secureConnectionTitle"
+                               text=""
+                               styleClass="private-chat-security-title"/>
+                        <Label fx:id="secureConnectionDetail"
+                               text=""
+                               wrapText="true"
+                               styleClass="private-chat-security-detail"/>
+                    </VBox>
                 </HBox>
                 <ScrollPane fx:id="messagesScrollPane"
                             fitToWidth="true"
@@ -129,12 +162,16 @@
                 </VBox>
             </VBox>
             <!-- No-recipient empty state -->
-            <VBox fx:id="noRecipientPane" alignment="CENTER" spacing="12.0">
-                <Label text="💬" style="-fx-font-size: 48px;"/>
+            <VBox fx:id="noRecipientPane" alignment="TOP_LEFT" spacing="12.0"
+                  StackPane.alignment="TOP_LEFT" maxWidth="Infinity">
+                <padding>
+                    <Insets top="24.0" right="16.0" bottom="16.0" left="16.0"/>
+                </padding>
                 <Label text="Your Private Chats"
                        style="-fx-font-size: 20px; -fx-font-weight: bold; -fx-text-fill: #F8FAFC;"/>
-                <Label text="Select someone from the member list to start a secure private conversation."
+                <Label text="Select an online user to start a secure private conversation."
                        style="-fx-font-size: 13px; -fx-text-fill: #94A3B8; -fx-wrap-text: true;"/>
+                <VBox fx:id="onlineUsersBox" spacing="4.0"/>
             </VBox>
         </StackPane>
     </center>
@@ -142,6 +179,7 @@
     <bottom>
         <StackPane style="-fx-background-color: #0F172A;">
             <HBox fx:id="composerBox" alignment="CENTER" spacing="10.0" maxWidth="800.0"
+                  StackPane.alignment="CENTER"
                   styleClass="private-chat-composer">
                 <padding>
                     <Insets top="8.0" right="10.0" bottom="8.0" left="10.0"/>
@@ -158,6 +196,16 @@
                           HBox.hgrow="ALWAYS"
                           styleClass="private-chat-input"
                           style="-fx-control-inner-background: #0F172A; -fx-background-color: #0F172A; -fx-text-fill: #F8FAFC; -fx-prompt-text-fill: #94A3B8;"/>
+                <Label fx:id="composerPresenceBadge"
+                       text="PRESENCE UNAVAILABLE"
+                       styleClass="private-chat-presence-unavailable"/>
+                <Button fx:id="verifyPeerButton"
+                        text="Verify Peer"
+                        onAction="#handleVerifyPeer"
+                        visible="false"
+                        managed="false"
+                        prefWidth="110.0"
+                        style="-fx-background-color: #1E293B; -fx-text-fill: #60A5FA; -fx-border-color: #3B82F6; -fx-border-radius: 8; -fx-background-radius: 8; -fx-cursor: hand;"/>
                 <Button fx:id="sendP2PButton"
                         text="Send P2P"
                         onAction="#handleSend"
