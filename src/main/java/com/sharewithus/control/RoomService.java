@@ -251,9 +251,10 @@ public class RoomService implements
     @Override
     public synchronized void onAuthenticated(UserSession session, AppProperties properties) {
         this.currentUser = session;
+        int controlPort = (properties != null ? properties : appProperties).getPorts().getControl();
         try {
             if (!nioControlServer.isRunning()) {
-                nioControlServer.start();
+                nioControlServer.start(controlPort);
             }
             // Re-advertise any rooms hosted by this user in H2
             if (session != null && discoveryService != null) {
@@ -273,7 +274,7 @@ public class RoomService implements
             }
         } catch (IOException ex) {
             log.error("Failed to start NioControlServer on TCP port {}: {}",
-                    appProperties.getPorts().getControl(), ex.getMessage(), ex);
+                    controlPort, ex.getMessage(), ex);
         }
     }
 
@@ -317,12 +318,14 @@ public class RoomService implements
         String cleanHostId = requireNonBlank(hostUserId, "hostUserId");
         String cleanHostName = (hostUsername != null && !hostUsername.isBlank()) ? hostUsername.trim() : cleanHostId;
 
+        int targetPort = appProperties.getPorts().getControl();
         try {
             if (!nioControlServer.isRunning()) {
-                nioControlServer.start();
+                nioControlServer.start(targetPort);
             }
         } catch (IOException ex) {
-            throw new IllegalStateException("Failed to start TCP 5000 server: " + ex.getMessage(), ex);
+            throw new IllegalStateException(
+                    "Failed to start TCP " + targetPort + " server: " + ex.getMessage(), ex);
         }
 
         String inviteCode = generateUniqueInviteCode(cleanName);

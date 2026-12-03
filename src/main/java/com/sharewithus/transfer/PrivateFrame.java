@@ -3,10 +3,15 @@ package com.sharewithus.transfer;
 import java.util.Objects;
 
 /**
- * Immutable model representing protocol frames on TCP 5001 for Direct P2P Private Transfers.
+ * Immutable model for the current local TCP 5001 direct-transfer frame implementation.
+ *
+ * <p>These frame values are not an approved/versioned interoperation contract.
+ * The application carries its random AES key in the {@code encryptedSessionKey}
+ * field inside mutually authenticated TLS, after the peer certificate pin is
+ * approved; the key is not independently encrypted.</p>
  *
  * Supports three frame types:
- * 1. TRANSFER_INIT (0x10) – Announces a direct private text or file transfer with metadata and session key.
+ * 1. TRANSFER_INIT (0x10) – Announces a direct private text or file transfer with metadata and session key bytes.
  * 2. DATA_CHUNK (0x11) – Carries an AES-256-GCM encrypted payload chunk with a 12-byte IV and sequence number.
  * 3. TRANSFER_ACK (0x12) – Confirms receipt and SHA-256/GCM integrity verification status.
  */

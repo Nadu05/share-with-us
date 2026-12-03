@@ -34,6 +34,7 @@ public class NioControlServer {
 
     private static final Logger log = LoggerFactory.getLogger(NioControlServer.class);
 
+    private final AppProperties appProperties;
     private final int configuredPort;
     private final Map<MessageType, FrameHandler> handlers = new ConcurrentHashMap<>();
     private final Map<SocketChannel, PeerSession> sessions = new ConcurrentHashMap<>();
@@ -49,11 +50,17 @@ public class NioControlServer {
 
     @Autowired
     public NioControlServer(AppProperties appProperties) {
-        this(appProperties.getPorts().getControl());
+        this.appProperties = java.util.Objects.requireNonNull(appProperties, "appProperties must not be null");
+        this.configuredPort = appProperties.getPorts().getControl();
     }
 
     public NioControlServer(int port) {
+        this.appProperties = null;
         this.configuredPort = port;
+    }
+
+    private int resolveConfiguredPort() {
+        return appProperties != null ? appProperties.getPorts().getControl() : configuredPort;
     }
 
     public void registerHandler(MessageType type, FrameHandler handler) {
@@ -71,14 +78,44 @@ public class NioControlServer {
     }
 
     public synchronized void start() throws IOException {
+        start(resolveConfiguredPort());
+    }
+
+    public synchronized void start(int port) throws IOException {
         if (running.get()) {
-            return;
+            int currentPort = getBoundPort();
+            if (port <= 0 || currentPort == port) {
+                return;
+            }
+            throw new IllegalStateException(
+                    "NioControlServer is already running on TCP port " + currentPort
+                            + " (cannot rebind to " + port + " while running)");
         }
-        selector = Selector.open();
-        serverChannel = ServerSocketChannel.open();
-        serverChannel.configureBlocking(false);
-        serverChannel.bind(new InetSocketAddress(configuredPort));
-        serverChannel.register(selector, SelectionKey.OP_ACCEPT);
+        Selector openedSelector = null;
+        ServerSocketChannel openedServerChannel = null;
+        try {
+            openedSelector = Selector.open();
+            openedServerChannel = ServerSocketChannel.open();
+            openedServerChannel.configureBlocking(false);
+            openedServerChannel.bind(new InetSocketAddress(port));
+            openedServerChannel.register(openedSelector, SelectionKey.OP_ACCEPT);
+        } catch (IOException | RuntimeException ex) {
+            if (openedServerChannel != null) {
+                try {
+                    openedServerChannel.close();
+                } catch (IOException ignored) {
+                }
+            }
+            if (openedSelector != null) {
+                try {
+                    openedSelector.close();
+                } catch (IOException ignored) {
+                }
+            }
+            throw ex;
+        }
+        this.selector = openedSelector;
+        this.serverChannel = openedServerChannel;
 
         int poolSize = Math.max(4, Runtime.getRuntime().availableProcessors());
         workerPool = Executors.newFixedThreadPool(poolSize, r -> {
@@ -95,13 +132,14 @@ public class NioControlServer {
     }
 
     public int getBoundPort() {
-        if (serverChannel == null) {
-            return configuredPort;
+        ServerSocketChannel channel = this.serverChannel;
+        if (channel == null || !channel.isOpen()) {
+            return resolveConfiguredPort();
         }
         try {
-            return ((InetSocketAddress) serverChannel.getLocalAddress()).getPort();
+            return ((InetSocketAddress) channel.getLocalAddress()).getPort();
         } catch (IOException e) {
-            return configuredPort;
+            return resolveConfiguredPort();
         }
     }
 
@@ -180,11 +218,18 @@ public class NioControlServer {
 
     private void runSelectorLoop() {
         while (running.get()) {
+            Selector sel = this.selector;
+            if (sel == null || !sel.isOpen()) {
+                break;
+            }
             try {
                 enablePendingWriteInterests();
-                selector.select(500);
+                sel.select(500);
+                if (!running.get() || !sel.isOpen()) {
+                    break;
+                }
 
-                Iterator<SelectionKey> keys = selector.selectedKeys().iterator();
+                Iterator<SelectionKey> keys = sel.selectedKeys().iterator();
                 while (keys.hasNext()) {
                     SelectionKey key = keys.next();
                     keys.remove();
@@ -306,8 +351,18 @@ public class NioControlServer {
         if (!running.compareAndSet(true, false)) {
             return;
         }
-        if (selector != null) {
-            selector.wakeup();
+        Selector sel = this.selector;
+        ServerSocketChannel srv = this.serverChannel;
+        ExecutorService pool = this.workerPool;
+        Thread selThread = this.selectorThread;
+        this.selector = null;
+        this.serverChannel = null;
+        this.workerPool = null;
+        this.selectorThread = null;
+        pendingWriteOps.clear();
+
+        if (sel != null) {
+            sel.wakeup();
         }
         for (SocketChannel channel : sessions.keySet()) {
             try {
@@ -317,16 +372,23 @@ public class NioControlServer {
         }
         sessions.clear();
         try {
-            if (serverChannel != null) {
-                serverChannel.close();
+            if (srv != null) {
+                srv.close();
             }
-            if (selector != null) {
-                selector.close();
+            if (sel != null) {
+                sel.close();
             }
         } catch (IOException ignored) {
         }
-        if (workerPool != null) {
-            workerPool.shutdownNow();
+        if (pool != null) {
+            pool.shutdownNow();
+        }
+        if (selThread != null && selThread != Thread.currentThread()) {
+            try {
+                selThread.join(1000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 }

@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sharewithus.common.NetworkLifecycleListener;
 import com.sharewithus.common.UserSession;
 import com.sharewithus.config.AppProperties;
+import com.sharewithus.control.NioControlServer;
 import com.sharewithus.discovery.model.BeaconPayload;
 import com.sharewithus.discovery.model.HostedRoomInfo;
 import jakarta.annotation.PreDestroy;
@@ -50,6 +51,7 @@ public class DiscoveryService implements NetworkLifecycleListener {
     private final AppProperties appProperties;
     private final PresenceService presenceService;
     private final ObjectMapper objectMapper;
+    private final NioControlServer nioControlServer;
 
     private final ConcurrentHashMap<String, HostedRoomInfo> hostedRooms = new ConcurrentHashMap<>();
     private final Set<Integer> localTargetPorts = ConcurrentHashMap.newKeySet();
@@ -63,14 +65,30 @@ public class DiscoveryService implements NetworkLifecycleListener {
     private volatile boolean broadcastLanEnabled = true;
 
     @Autowired
+    public DiscoveryService(
+            AppProperties appProperties,
+            PresenceService presenceService,
+            @Autowired(required = false) NioControlServer nioControlServer) {
+        this(appProperties, presenceService, new ObjectMapper(), nioControlServer);
+    }
+
     public DiscoveryService(AppProperties appProperties, PresenceService presenceService) {
-        this(appProperties, presenceService, new ObjectMapper());
+        this(appProperties, presenceService, new ObjectMapper(), null);
     }
 
     DiscoveryService(AppProperties appProperties, PresenceService presenceService, ObjectMapper objectMapper) {
+        this(appProperties, presenceService, objectMapper, null);
+    }
+
+    DiscoveryService(
+            AppProperties appProperties,
+            PresenceService presenceService,
+            ObjectMapper objectMapper,
+            NioControlServer nioControlServer) {
         this.appProperties = appProperties;
         this.presenceService = presenceService;
         this.objectMapper = objectMapper;
+        this.nioControlServer = nioControlServer;
         this.activeProperties = appProperties;
         loadPeerPortsFromSystemProperty();
     }
@@ -236,13 +254,21 @@ public class DiscoveryService implements NetworkLifecycleListener {
             throw new IllegalStateException("Cannot serialize beacon without an authenticated user session");
         }
 
+        int controlPort = props.getPorts().getControl();
+        if (nioControlServer != null && nioControlServer.isRunning()) {
+            int boundPort = nioControlServer.getBoundPort();
+            if (boundPort > 0) {
+                controlPort = boundPort;
+            }
+        }
+
         List<HostedRoomInfo> roomsSnapshot = new ArrayList<>(hostedRooms.values());
         while (true) {
             BeaconPayload payload = new BeaconPayload(
                     BeaconPayload.TYPE_BEACON,
                     session.userId(),
                     session.displayName(),
-                    props.getPorts().getControl(),
+                    controlPort,
                     props.getPorts().getTls(),
                     props.getPorts().getHttp(),
                     roomsSnapshot,

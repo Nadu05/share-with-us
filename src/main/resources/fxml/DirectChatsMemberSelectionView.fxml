@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<?import javafx.geometry.Insets?>
+<?import javafx.scene.control.Label?>
+<?import javafx.scene.control.ScrollPane?>
+<?import javafx.scene.control.TextField?>
+<?import javafx.scene.layout.BorderPane?>
+<?import javafx.scene.layout.FlowPane?>
+<?import javafx.scene.layout.HBox?>
+<?import javafx.scene.layout.StackPane?>
+<?import javafx.scene.layout.VBox?>
+
+<BorderPane fx:id="directChatsSelectionRoot"
+            xmlns="http://javafx.com/javafx/21"
+            xmlns:fx="http://javafx.com/fxml/1"
+            fx:controller="com.sharewithus.ui.DirectChatsMemberSelectionController"
+            styleClass="direct-chats-selection-view"
+            stylesheets="@../styles/direct-chats-selection.css"
+            prefWidth="1200.0"
+            prefHeight="780.0"
+            minWidth="480.0"
+            minHeight="400.0">
+    <top>
+        <VBox spacing="18.0">
+            <padding>
+                <Insets top="24.0" right="28.0" bottom="0.0" left="28.0"/>
+            </padding>
+            <VBox spacing="5.0">
+                <Label text="Start a private conversation" styleClass="direct-chats-title"/>
+                <Label text="Choose someone currently online and discovered on your local network."
+                       styleClass="direct-chats-subtitle"
+                       wrapText="true"/>
+            </VBox>
+            <HBox alignment="CENTER_LEFT" spacing="10.0">
+                <TextField fx:id="memberSearchField"
+                           promptText="Search online users by username..."
+                           styleClass="direct-chats-search"
+                           HBox.hgrow="ALWAYS"/>
+                
+            </HBox>
+        </VBox>
+    </top>
+    <center>
+        <VBox spacing="0.0">
+            <padding>
+                <Insets top="24.0" right="28.0" bottom="24.0" left="28.0"/>
+            </padding>
+            <StackPane VBox.vgrow="ALWAYS" alignment="TOP_LEFT">
+                <ScrollPane fx:id="membersScrollPane"
+                            fitToWidth="true"
+                            hbarPolicy="NEVER"
+                            vbarPolicy="AS_NEEDED"
+                            pannable="true"
+                            styleClass="direct-chats-member-scroll">
+                    <content>
+                        <FlowPane fx:id="memberCardsRow"
+                              alignment="TOP_LEFT"
+                              hgap="24.0"
+                              vgap="24.0"
+                              styleClass="direct-chats-member-row">
+                        </FlowPane>
+                    </content>
+                </ScrollPane>
+                <VBox fx:id="emptyStatePane"
+                      alignment="CENTER"
+                      spacing="10.0"
+                      styleClass="direct-chats-empty-state">
+                    <Label text="◎" styleClass="direct-chats-empty-icon"/>
+                    <Label fx:id="emptyStateTitleLabel"
+                           text="No users are online right now"
+                           styleClass="direct-chats-empty-title"/>
+                    <Label fx:id="emptyStateSubtitleLabel"
+                           text="This list contains currently online users discovered on your LAN."
+                           styleClass="direct-chats-empty-detail"
+                           wrapText="true"
+                           maxWidth="480.0"/>
+                </VBox>
+            </StackPane>
+        </VBox>
+    </center>
+</BorderPane>
