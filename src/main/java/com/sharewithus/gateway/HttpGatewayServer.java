@@ -139,9 +139,36 @@ public class HttpGatewayServer implements NetworkLifecycleListener {
                 HttpResponseWriter.writeText(out, 400, "Bad Request", badReq.getMessage(), null, false);
             } catch (SocketTimeoutException timeout) {
                 HttpResponseWriter.writeText(out, 408, "Request Timeout", "Request timed out.", null, false);
+            } finally {
+                finishGracefully(socket, in);
             }
         } catch (IOException ex) {
             log.debug("HTTP client connection closed: {}", ex.getMessage());
+        }
+    }
+
+    /**
+     * Half-closes the output stream so the client receives EOF after the HTTP response,
+     * and drains any unread request bytes (e.g., after an early 400 parse failure) so the
+     * OS TCP stack does not emit RST while unread data remains in the receive buffer.
+     */
+    private static void finishGracefully(Socket socket, InputStream in) {
+        try {
+            if (!socket.isClosed() && !socket.isOutputShutdown()) {
+                socket.shutdownOutput();
+            }
+            if (!socket.isClosed() && !socket.isInputShutdown()) {
+                socket.setSoTimeout(250);
+                byte[] discard = new byte[1024];
+                int totalDiscarded = 0;
+                int read;
+                while (totalDiscarded < HttpRequestParser.MAX_HEADER_BYTES
+                        && (read = in.read(discard)) != -1) {
+                    totalDiscarded += read;
+                }
+            }
+        } catch (IOException ignored) {
+            // Peer already closed or timed out waiting for peer FIN
         }
     }
 }
