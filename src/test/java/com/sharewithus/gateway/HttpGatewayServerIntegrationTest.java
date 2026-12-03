@@ -159,8 +159,12 @@ class HttpGatewayServerIntegrationTest {
 
     @Test
     void malformedRequestReturns400() throws IOException {
-        String response = sendRaw("GARBAGE REQUEST LINE\r\n\r\n");
-        assertThat(response).startsWith("HTTP/1.1 400 Bad Request");
+        for (int i = 0; i < 20; i++) {
+            String response = sendRaw("GARBAGE REQUEST LINE\r\nHost: 127.0.0.1\r\n\r\n");
+            assertThat(response).startsWith("HTTP/1.1 400 Bad Request");
+        }
+        String badHeaderResponse = sendRaw("GET /download HTTP/1.1\r\nInvalidHeaderWithoutColon\r\nHost: 127.0.0.1\r\n\r\n");
+        assertThat(badHeaderResponse).startsWith("HTTP/1.1 400 Bad Request");
     }
 
     private String sendRequest(String method, String target) throws IOException {
