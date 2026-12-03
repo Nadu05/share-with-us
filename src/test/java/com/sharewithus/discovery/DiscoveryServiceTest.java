@@ -70,6 +70,33 @@ class DiscoveryServiceTest {
         }
     }
 
+    @Test
+    void peerPortsPropertyEnablesMultiInstanceLocalhostDiscoveryWithoutCodeHooks() throws Exception {
+        AppProperties propsA = createFastProps(15222, 5000, 5001, 8080);
+        propsA.getDiscovery().setPeerPorts("15232");
+        AppProperties propsB = createFastProps(15232, 5010, 5011, 8081);
+        propsB.getDiscovery().setPeerPorts("15222");
+
+        PresenceService presenceA = new PresenceService(propsA);
+        PresenceService presenceB = new PresenceService(propsB);
+        DiscoveryService serviceA = new DiscoveryService(propsA, presenceA);
+        DiscoveryService serviceB = new DiscoveryService(propsB, presenceB);
+        serviceA.setBroadcastLanEnabled(false);
+        serviceB.setBroadcastLanEnabled(false);
+
+        try {
+            serviceA.onAuthenticated(new UserSession("u-a", "Alice", "alice"), propsA);
+            serviceB.onAuthenticated(new UserSession("u-b", "Bob", "bob"), propsB);
+
+            waitUntil(() -> presenceB.isPeerOnline("u-a") && presenceA.isPeerOnline("u-b"), 2000L);
+            assertThat(presenceB.isPeerOnline("u-a")).isTrue();
+            assertThat(presenceA.isPeerOnline("u-b")).isTrue();
+        } finally {
+            serviceA.stop();
+            serviceB.stop();
+        }
+    }
+
     private static AppProperties createFastProps(int udpPort, int controlPort, int tlsPort, int httpPort) {
         AppProperties props = new AppProperties();
         props.getPorts().setDiscovery(udpPort);

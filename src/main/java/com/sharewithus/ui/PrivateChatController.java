@@ -4,10 +4,16 @@ import com.sharewithus.common.SessionProvider;
 import com.sharewithus.common.UserSession;
 import com.sharewithus.discovery.PresenceService;
 import com.sharewithus.discovery.model.PeerStatus;
+import com.sharewithus.saved.SaveOutcome;
+import com.sharewithus.saved.SavedItemService;
+import com.sharewithus.transfer.PrivateChatNetworkLifecycleListener;
 import com.sharewithus.transfer.PeerEndpoint;
 import com.sharewithus.transfer.PeerLookupGateway;
 import com.sharewithus.transfer.PrivateChatService;
 import com.sharewithus.transfer.PrivateFrame;
+import com.sharewithus.transfer.PrivateFileTransfer;
+import com.sharewithus.transfer.PrivateMessageHistory;
+import com.sharewithus.transfer.PrivateMessageHistoryService;
 import javafx.application.Platform;
 import javafx.fxml.FXML;
 import javafx.fxml.Initializable;
@@ -21,6 +27,7 @@ import javafx.scene.control.TextArea;
 import javafx.scene.control.TextField;
 import javafx.scene.input.KeyCode;
 import javafx.scene.input.KeyEvent;
+import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.VBox;
@@ -34,75 +41,119 @@ import org.springframework.stereotype.Component;
 import javax.net.ssl.SSLSocket;
 import java.io.File;
 import java.io.IOException;
+import java.net.Inet6Address;
+import java.net.InetAddress;
 import java.net.URL;
+import java.net.UnknownHostException;
+import java.nio.file.Path;
+import java.time.Instant;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
+import java.util.Arrays;
+import java.util.Map;
 import java.util.ResourceBundle;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * Controller for the Member 4 private chat view ({@code PrivateChatView.fxml}).
  *
- * Wires the UI to {@link PrivateChatService} (transport plumbing only). The
- * service bean is requested lazily via {@link ObjectProvider} so the PKCS12
- * keystore and TCP 5001 listener are only created when the user explicitly
- * starts the listener or initiates a manual connection test.
+ * Attaches the UI to the authenticated lifecycle-owned {@link PrivateChatService}
+ * and hands off a file only after the service's verified-completion callback.
+ * The controller never initializes or starts the TLS service itself.
  *
- * <b>Security truthfulness:</b> the Send button is disabled — no
- * TRANSFER_INIT / DATA_CHUNK frames are sent and no session-key exchange
- * exists yet. Local echoes are display-only and are NOT delivered or
- * encrypted. TLS status text must never imply verified peer identity: the
- * self-signed peer trust policy is an unresolved team-leader decision.
+ * <b>Security truthfulness:</b> sending requires a current online recipient
+ * and a verified certificate pin. On first contact, users must compare the
+ * displayed fingerprint through a separate trusted channel before approving
+ * it. Local history is plaintext at rest.
  *
  * <p>Prototype-scoped like the other FXML controllers: every load of
  * {@code PrivateChatView.fxml} (e.g. navigating away and back to Direct
  * Chats) gets a fresh controller, so no stale view state or duplicate
  * listener registrations can accumulate. The underlying
- * {@code PrivateChatService} remains a singleton and is still only created
- * lazily via {@link ObjectProvider}.</p>
+ * {@code PrivateChatService} remains a singleton and is created lazily by the
+ * authenticated lifecycle's {@link ObjectProvider}.</p>
  */
 @Component
 @Scope(ConfigurableBeanFactory.SCOPE_PROTOTYPE)
 public class PrivateChatController implements Initializable {
 
     /** Documented private-transfer limit: 25 MB (26,214,400 bytes). */
-    private static final long MAX_FILE_SIZE_BYTES = 26_214_400L;
+    private static final long MAX_FILE_SIZE_BYTES = PrivateFileTransfer.MAX_FILE_SIZE_BYTES;
     private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern("HH:mm");
 
-    private final ObjectProvider<PrivateChatService> serviceProvider;
+    private final ObjectProvider<PrivateChatNetworkLifecycleListener> lifecycleProvider;
     private final ObjectProvider<SessionProvider> sessionProvider;
     private final ObjectProvider<PresenceService> presenceProvider;
     private final ObjectProvider<PeerLookupGateway> lookupProvider;
     private final ObjectProvider<PrivateChatRecipientSelection> recipientSelectionProvider;
+    private final ObjectProvider<SavedItemService> savedItemServiceProvider;
+    private final ObjectProvider<PrivateMessageHistoryService> messageHistoryProvider;
     private volatile int lookupGeneration;
+    private volatile int historyGeneration;
     private volatile PrivateChatService service;
-    private volatile PrivateChatService.Listener installedListener;
+    private volatile PrivateChatService.StatusListener installedListener;
     private volatile boolean listenerRegistered = false;
     private volatile PresenceService presenceService;
     private volatile Runnable installedPresenceListener;
+    private final Map<SSLSocket, String> verifiedPeerBySocket = new ConcurrentHashMap<>();
     private volatile String recipientUserId;
+    private volatile boolean disposed;
+    private volatile boolean transferInProgress;
+    private volatile Path selectedFilePath;
+    private Runnable backAction;
     /** True while at least one TLS channel is open; guards badge downgrade on failed attempts. */
     volatile boolean tlsChannelOpen;
 
-    public PrivateChatController(ObjectProvider<PrivateChatService> serviceProvider,
+    @FXML
+    private BorderPane privateChatRoot;
+
+    @FXML
+    private Button backToMembersButton;
+
+    public PrivateChatController(ObjectProvider<PrivateChatNetworkLifecycleListener> lifecycleProvider,
                                  ObjectProvider<SessionProvider> sessionProvider,
                                  ObjectProvider<PresenceService> presenceProvider,
                                  ObjectProvider<PeerLookupGateway> lookupProvider,
-                                 ObjectProvider<PrivateChatRecipientSelection> recipientSelectionProvider) {
-        this.serviceProvider = serviceProvider;
+                                 ObjectProvider<PrivateChatRecipientSelection> recipientSelectionProvider,
+                                 ObjectProvider<SavedItemService> savedItemServiceProvider,
+                                 ObjectProvider<PrivateMessageHistoryService> messageHistoryProvider) {
+        this.lifecycleProvider = lifecycleProvider;
         this.sessionProvider = sessionProvider;
         this.presenceProvider = presenceProvider;
         this.lookupProvider = lookupProvider;
         this.recipientSelectionProvider = recipientSelectionProvider;
+        this.savedItemServiceProvider = savedItemServiceProvider;
+        this.messageHistoryProvider = messageHistoryProvider;
     }
 
     @FXML
     private Label peerNameLabel;
 
     @FXML
+    private Label peerAvatarLabel;
+
+    @FXML
     private Label presenceLabel;
 
     @FXML
+    private Label composerPresenceBadge;
+
+    @FXML
     private Label peerPresenceDot;
+
+    @FXML private javafx.scene.layout.VBox conversationPane;
+    @FXML private javafx.scene.layout.VBox noRecipientPane;
+    @FXML private javafx.scene.layout.VBox onlineUsersBox;
+    @FXML private javafx.scene.layout.HBox composerBox;
+    @FXML private HBox secureConnectionBanner;
+    @FXML private Label secureConnectionIcon;
+    @FXML private Label secureConnectionTitle;
+    @FXML private Label secureConnectionDetail;
 
     @FXML
     private Label connectionStatusLabel;
@@ -144,10 +195,19 @@ public class PrivateChatController implements Initializable {
     private Button sendP2PButton;
 
     @FXML
+    private Button verifyPeerButton;
+
+    @FXML
+    private Button sendFileButton;
+
+    @FXML
     private Button attachFileButton;
 
     @FXML
     private Label selectedFileLabel;
+
+    @FXML
+    private javafx.scene.control.ProgressBar transferProgressBar;
 
     @FXML
     private Button startListenerButton;
@@ -169,13 +229,32 @@ public class PrivateChatController implements Initializable {
 
     @Override
     public void initialize(URL location, ResourceBundle resources) {
+        if (privateChatRoot != null) {
+            privateChatRoot.sceneProperty().addListener((observable, oldScene, newScene) -> {
+                if (oldScene != null && newScene == null) {
+                    dispose();
+                }
+            });
+        }
         if (securityBadgeLabel != null) {
-            securityBadgeLabel.setText("Direct P2P • Encryption Pending");
+            securityBadgeLabel.setText("Security Pending • Identity Unverified");
             applySecurityBadgeStyle("private-chat-status-pending");
+        }
+        if (backToMembersButton != null) {
+            backToMembersButton.setVisible(false);
+            backToMembersButton.setManaged(false);
         }
         if (peerEndpointLabel != null) {
             peerEndpointLabel.setText("Endpoint: unavailable");
+            peerEndpointLabel.setVisible(false);
+            peerEndpointLabel.setManaged(false);
         }
+        if (composerPresenceBadge != null) {
+            composerPresenceBadge.setTooltip(new javafx.scene.control.Tooltip(
+                    "Discovery presence does not verify the recipient or establish a TLS connection."));
+            updateComposerPresenceBadge("PRESENCE UNAVAILABLE", "private-chat-presence-unavailable");
+        }
+        hideSecurityBanner();
         // Enter sends; Shift+Enter inserts a newline.
         messageInput.addEventFilter(KeyEvent.KEY_PRESSED, event -> {
             if (event.getCode() == KeyCode.ENTER && !event.isShiftDown()) {
@@ -184,13 +263,18 @@ public class PrivateChatController implements Initializable {
             }
         });
 
-        // Sending is unavailable until the team defines the session-key
-        // exchange and private message protocol. handleSend remains for
-        // local echo only and is not reachable while the button is disabled.
         sendP2PButton.setDisable(true);
         sendP2PButton.setTooltip(new javafx.scene.control.Tooltip(
-                "Sending is disabled: the session-key exchange and private "
-                        + "message protocol are pending team-leader approval."));
+                "Send only after the recipient certificate has been pinned."));
+        if (verifyPeerButton != null) {
+            verifyPeerButton.setTooltip(new javafx.scene.control.Tooltip(
+                    "Verify and pin the recipient certificate over TLS. This sends no message or file."));
+            verifyPeerButton.setVisible(false);
+            verifyPeerButton.setManaged(false);
+        }
+        if (sendFileButton != null) {
+            sendFileButton.setDisable(true);
+        }
 
         // Consume any pending recipient selection staged by the member-list
         // integration before this view was opened.
@@ -201,55 +285,112 @@ public class PrivateChatController implements Initializable {
         if (pending != null && pending.userId() != null) {
             setRecipient(pending.userId(), pending.displayName());
         }
+        populateOnlineUsers();
 
-        // Display the authenticated local identity when Member 5's session is
-        // available; absence of a session is shown honestly, never faked.
+        // The listener is started by the authenticated application lifecycle.
+        // Attach only after authentication; do not initialize TLS before login.
+        attachToAuthenticatedService();
+    }
+
+    /** Lists online peers (Member 1 presence) in the no-recipient empty state; click selects. */
+    private void populateOnlineUsers() {
+        if (onlineUsersBox == null) {
+            return;
+        }
+        onlineUsersBox.getChildren().clear();
+        com.sharewithus.discovery.PresenceService ps = presenceProvider.getIfAvailable();
+        if (ps == null) {
+            return;
+        }
+        for (PeerStatus peer : ps.getOnlinePeers()) {
+            if (peer == null || peer.userId() == null || peer.userId().isBlank()) {
+                continue;
+            }
+            String name = peer.username() != null && !peer.username().isBlank()
+                    ? peer.username() : peer.userId();
+            Label row = new Label("●  " + name);
+            row.setStyle("-fx-text-fill: #F8FAFC; -fx-font-size: 14px; -fx-cursor: hand;");
+            row.setOnMouseClicked(e -> setRecipient(peer.userId(), name));
+            onlineUsersBox.getChildren().add(row);
+        }
     }
 
     /**
      * Selects the private-chat recipient. Intended to be called by the
-     * Member 5 navigation/member-selection integration once that contract
-     * exists; safe to call with {@code null} to clear the selection.
+     * Discovery navigation/member-selection integration; safe to call with
+     * {@code null} to clear the selection.
      *
      * <p>Presence reflects Member 1 discovery heartbeats only — it does NOT
      * prove a TLS connection, a known endpoint, or verified identity.</p>
      */
     public void setRecipient(String userId, String displayName) {
-        recipientUserId = (userId == null || userId.isBlank()) ? null : userId.trim();
+        String selectedUserId = (userId == null || userId.isBlank()) ? null : userId.trim();
+        boolean recipientChanged = !java.util.Objects.equals(recipientUserId, selectedUserId);
+        recipientUserId = selectedUserId;
         lookupGeneration++; // invalidate any in-flight lookup for a previous recipient
+        boolean hasRecipient = selectedUserId != null;
         runOnFxThread(() -> {
+            if (conversationPane != null) {
+                conversationPane.setVisible(hasRecipient);
+                conversationPane.setManaged(hasRecipient);
+            }
+            if (noRecipientPane != null) {
+                noRecipientPane.setVisible(!hasRecipient);
+                noRecipientPane.setManaged(!hasRecipient);
+            }
+            // The composer stays visible in every state per design; its
+            // controls are gated by canSendPrivateTransfer()/updateActionAvailability.
+            if (recipientChanged) {
+                clearSelectedFile();
+                clearConversation();
+                setTlsBadgePending();
+                updateIdentityBadgeForSelectedRecipient();
+            }
             peerNameLabel.setText(displayName != null && !displayName.isBlank()
                     ? displayName : (recipientUserId != null ? recipientUserId : "Private Conversation"));
+            if (peerAvatarLabel != null) {
+                peerAvatarLabel.setText(initials(displayName != null && !displayName.isBlank()
+                        ? displayName : recipientUserId));
+            }
+            if (connectionStatusLabel != null) {
+                connectionStatusLabel.setText(recipientUserId == null
+                        ? "Waiting for recipient" : "Recipient selected");
+            }
             if (peerEndpointLabel != null) {
                 peerEndpointLabel.setText("Endpoint: unavailable");
             }
             refreshPresence();
+            loadConversationHistory();
         });
     }
 
     private void refreshPresence() {
+        if (disposed) {
+            return;
+        }
+        if (!Platform.isFxApplicationThread()) {
+            runOnFxThread(this::refreshPresence);
+            return;
+        }
+
         String userId = recipientUserId;
+        clearDiscoveredEndpoint();
         if (userId == null) {
             presenceLabel.setText("Presence: none selected");
             presenceLabel.setStyle("-fx-text-fill: #94A3B8; -fx-font-size: 11px;");
-            if (peerPresenceDot != null) {
-                peerPresenceDot.setStyle("-fx-text-fill: #94A3B8; -fx-font-size: 10px;");
-            }
+            updateComposerPresenceBadge("NO RECIPIENT", "private-chat-presence-unavailable");
+            updatePeerPresenceDot("#94A3B8");
             if (peerEndpointLabel != null) {
                 peerEndpointLabel.setText("Endpoint: unavailable");
             }
+            updateActionAvailability();
             return;
         }
         PresenceService ps = presenceProvider.getIfAvailable();
         if (ps == null) {
-            presenceLabel.setText("Presence: unavailable");
-            presenceLabel.setStyle("-fx-text-fill: #94A3B8; -fx-font-size: 11px;");
-            if (peerEndpointLabel != null) {
-                peerEndpointLabel.setText("Endpoint: unavailable");
-            }
-            if (peerPresenceDot != null) {
-                peerPresenceDot.setStyle("-fx-text-fill: #94A3B8; -fx-font-size: 10px;");
-            }
+            detachPresenceListener();
+            setPresenceUnavailable();
+            updateActionAvailability();
             return;
         }
         if (presenceService != ps) {
@@ -259,56 +400,274 @@ public class PrivateChatController implements Initializable {
                 presenceService.removePresenceListener(installedPresenceListener);
             }
             presenceService = ps;
-            installedPresenceListener = this::refreshPresence;
+            installedPresenceListener = () -> runOnFxThread(this::refreshPresence);
             ps.addPresenceListener(installedPresenceListener);
         }
-        ps.getPeerStatus(userId).ifPresentOrElse(
-                peer -> {
-                    if (peer.online()) {
-                        presenceLabel.setText("Presence: online (discovery) — not a verified connection");
-                        presenceLabel.setStyle("-fx-text-fill: #34D399; -fx-font-size: 11px;");
-                        if (peerEndpointLabel != null) {
-                            peerEndpointLabel.setText(peer.ip() + ":" + peer.tlsPort());
-                        }
-                        if (peerPresenceDot != null) {
-                            peerPresenceDot.setStyle("-fx-text-fill: #34D399; -fx-font-size: 10px;");
-                        }
-                        // Prefill the manual test fields with the real
-                        // discovered endpoint — the user still must click
-                        // Connect; nothing auto-connects.
-                        if (hostField != null) {
-                            hostField.setText(peer.ip());
-                        }
-                        if (portField != null) {
-                            portField.setText(String.valueOf(peer.tlsPort()));
-                        }
-                    } else {
-                        presenceLabel.setText("Presence: offline");
-                        presenceLabel.setStyle("-fx-text-fill: #F87171; -fx-font-size: 11px;");
-                        if (peerPresenceDot != null) {
-                            peerPresenceDot.setStyle("-fx-text-fill: #F87171; -fx-font-size: 10px;");
-                        }
-                        if (peerEndpointLabel != null) {
-                            peerEndpointLabel.setText("Endpoint: unavailable");
-                        }
-                        if (hostField != null) {
-                            hostField.clear();
-                        }
-                        if (portField != null) {
-                            portField.clear();
-                        }
+        PeerStatus peer = ps.getPeerStatus(userId).orElse(null);
+        if (peer == null || !userId.equals(peer.userId())) {
+            setPresenceUnavailable();
+            updateActionAvailability();
+            return;
+        }
+        if (!peer.online()) {
+            presenceLabel.setText("Presence: offline");
+            presenceLabel.setStyle("-fx-text-fill: #F87171; -fx-font-size: 11px;");
+            updateComposerPresenceBadge("PEER OFFLINE", "private-chat-presence-offline");
+            updatePeerPresenceDot("#F87171");
+            updateActionAvailability();
+            return;
+        }
+
+        presenceLabel.setText("Presence: online (discovery) — not a verified connection");
+        presenceLabel.setStyle("-fx-text-fill: #34D399; -fx-font-size: 11px;");
+        updateComposerPresenceBadge("PEER ONLINE", "private-chat-presence-online");
+        updatePeerPresenceDot("#34D399");
+        if (hasValidEndpoint(peer)) {
+            String ip = peer.ip().trim();
+            String endpoint = (ip.contains(":") ? "[" + ip + "]" : ip) + ":" + peer.tlsPort();
+            if (peerEndpointLabel != null) {
+                peerEndpointLabel.setText("Endpoint: " + endpoint);
+                peerEndpointLabel.setVisible(true);
+                peerEndpointLabel.setManaged(true);
+            }
+            // Prefill only from a usable, current online snapshot. Nothing auto-connects.
+            if (hostField != null) {
+                hostField.setText(ip);
+            }
+            if (portField != null) {
+                portField.setText(String.valueOf(peer.tlsPort()));
+            }
+        }
+        updateActionAvailability();
+    }
+
+    private PeerStatus selectedOnlinePeer() {
+        String selectedUserId = recipientUserId;
+        if (selectedUserId == null) {
+            return null;
+        }
+        PresenceService presence = presenceProvider.getIfAvailable();
+        PeerStatus peer = presence == null
+                ? null : presence.getPeerStatus(selectedUserId).orElse(null);
+        return peer != null && selectedUserId.equals(peer.userId())
+                && peer.online() && hasValidEndpoint(peer) ? peer : null;
+    }
+
+    private UserSession currentUser() {
+        SessionProvider sessions = sessionProvider.getIfAvailable();
+        return sessions == null ? null : sessions.getCurrentUser().orElse(null);
+    }
+
+    private boolean canSendPrivateTransfer() {
+        PrivateChatService currentService = service;
+        UserSession user = currentUser();
+        PeerStatus peer = selectedOnlinePeer();
+        return currentService != null
+                && currentService.isRunning()
+                && user != null && user.userId() != null && !user.userId().isBlank()
+                && peer != null
+                && currentService.hasPinnedPeerIdentity(peer.userId())
+                && !transferInProgress;
+    }
+
+    private void updateActionAvailability() {
+        PeerStatus peer = selectedOnlinePeer();
+        UserSession user = currentUser();
+        PrivateChatService currentService = service;
+        boolean serviceReady = currentService != null && currentService.isRunning()
+                && user != null && user.userId() != null && !user.userId().isBlank();
+        boolean peerReady = serviceReady && peer != null;
+        boolean identityPinned = peerReady && currentService.hasPinnedPeerIdentity(peer.userId());
+
+        if (sendP2PButton != null) {
+            boolean showSend = !peerReady || identityPinned;
+            sendP2PButton.setVisible(showSend);
+            sendP2PButton.setManaged(showSend);
+            sendP2PButton.setDisable(!identityPinned || transferInProgress);
+        }
+        if (verifyPeerButton != null) {
+            boolean showVerify = peerReady && !identityPinned;
+            verifyPeerButton.setVisible(showVerify);
+            verifyPeerButton.setManaged(showVerify);
+            verifyPeerButton.setDisable(!showVerify || transferInProgress);
+        }
+        if (sendFileButton != null) {
+            sendFileButton.setDisable(!canSendPrivateTransfer() || selectedFilePath == null);
+        }
+    }
+
+    private void clearConversation() {
+        if (messagesContainer == null) {
+            return;
+        }
+        messagesContainer.getChildren().removeIf(node -> node != emptyStateLabel);
+        if (emptyStateLabel != null) {
+            emptyStateLabel.setText("No messages yet.");
+            emptyStateLabel.setVisible(true);
+            emptyStateLabel.setManaged(true);
+        }
+    }
+
+    private void loadConversationHistory() {
+        PrivateMessageHistoryService history = messageHistoryProvider.getIfAvailable();
+        UserSession user = currentUser();
+        String peerId = recipientUserId;
+        if (history == null || user == null || user.userId() == null
+                || peerId == null || peerId.isBlank()) {
+            return;
+        }
+        int generation = ++historyGeneration;
+        CompletableFuture.supplyAsync(
+                        () -> history.loadConversation(user.userId(), peerId))
+                .whenComplete((records, error) -> runOnFxThread(() -> {
+                    if (disposed || generation != historyGeneration
+                            || !peerId.equals(recipientUserId)) {
+                        return;
                     }
-                },
-                () -> {
-                    presenceLabel.setText("Presence: unknown");
-                    presenceLabel.setStyle("-fx-text-fill: #FBBF24; -fx-font-size: 11px;");
-                    if (peerPresenceDot != null) {
-                        peerPresenceDot.setStyle("-fx-text-fill: #FBBF24; -fx-font-size: 10px;");
+                    if (error != null) {
+                        setConnectionStatus("Could not load private message history: "
+                                + safeMessage(unwrapLookupError(error)));
+                        return;
                     }
-                    if (peerEndpointLabel != null) {
-                        peerEndpointLabel.setText("Endpoint: unavailable");
+                    clearConversation();
+                    for (PrivateMessageHistory record : records) {
+                        boolean local = user.userId().equals(record.getSenderId());
+                        String state = switch (record.getState()) {
+                            case PENDING -> "Pending — delivery not confirmed";
+                            case SENT -> record.isSenderIdentityVerified()
+                                    ? "Peer acknowledged — certificate pinned"
+                                    : "Peer acknowledged — identity not verified";
+                            case FAILED -> "Failed: " + record.getFailureReason();
+                            case RECEIVED -> record.isSenderIdentityVerified()
+                                    ? "Received — certificate pinned"
+                                    : "Received — sender identity not verified";
+                        };
+                        addMessageBubble(record.getContent(), local, state);
                     }
-                });
+                }));
+    }
+
+    private void clearDiscoveredEndpoint() {
+        if (peerEndpointLabel != null) {
+            peerEndpointLabel.setText("Endpoint: unavailable");
+            peerEndpointLabel.setVisible(false);
+            peerEndpointLabel.setManaged(false);
+        }
+        if (hostField != null) {
+            hostField.clear();
+        }
+        if (portField != null) {
+            portField.clear();
+        }
+    }
+
+    private void setPresenceUnavailable() {
+        presenceLabel.setText("Presence: unavailable");
+        presenceLabel.setStyle("-fx-text-fill: #94A3B8; -fx-font-size: 11px;");
+        updateComposerPresenceBadge("PRESENCE UNAVAILABLE", "private-chat-presence-unavailable");
+        updatePeerPresenceDot("#94A3B8");
+    }
+
+    private void updatePeerPresenceDot(String color) {
+        if (peerPresenceDot != null) {
+            peerPresenceDot.setStyle(
+                    "-fx-text-fill: " + color + "; -fx-font-size: 10px;");
+        }
+    }
+
+    private void updateComposerPresenceBadge(String text, String styleClass) {
+        if (composerPresenceBadge == null) {
+            return;
+        }
+        composerPresenceBadge.setText(text);
+        composerPresenceBadge.getStyleClass().removeAll(
+                "private-chat-presence-online",
+                "private-chat-presence-offline",
+                "private-chat-presence-unavailable");
+        composerPresenceBadge.getStyleClass().add(styleClass);
+    }
+
+    private static String initials(String displayName) {
+        if (displayName == null || displayName.isBlank()) {
+            return "?";
+        }
+        String[] parts = displayName.trim().split("\\s+");
+        if (parts.length == 1) {
+            return parts[0].substring(0, 1).toUpperCase(java.util.Locale.ROOT);
+        }
+        return (parts[0].substring(0, 1) + parts[parts.length - 1].substring(0, 1))
+                .toUpperCase(java.util.Locale.ROOT);
+    }
+
+    private static boolean hasValidEndpoint(PeerStatus peer) {
+        return peer.tlsPort() > 0 && peer.tlsPort() <= 65535 && isValidIpAddress(peer.ip());
+    }
+
+    private static boolean hasValidEndpoint(PeerEndpoint endpoint) {
+        return endpoint != null
+                && endpoint.isPlausible()
+                && isValidIpAddress(endpoint.host());
+    }
+
+    private static boolean sameIpAddress(String first, String second) {
+        try {
+            return Arrays.equals(InetAddress.getByName(first).getAddress(),
+                    InetAddress.getByName(second).getAddress());
+        } catch (UnknownHostException ex) {
+            return false;
+        }
+    }
+
+    private static boolean isValidIpAddress(String address) {
+        if (address == null || address.isBlank() || !address.equals(address.trim())) {
+            return false;
+        }
+        String ip = address;
+        if (ip.indexOf(':') >= 0) {
+            try {
+                return InetAddress.getByName(ip) instanceof Inet6Address;
+            } catch (UnknownHostException ex) {
+                return false;
+            }
+        }
+
+        String[] octets = ip.split("\\.", -1);
+        if (octets.length != 4) {
+            return false;
+        }
+        for (String octet : octets) {
+            if (octet.isEmpty() || octet.length() > 3) {
+                return false;
+            }
+            for (int i = 0; i < octet.length(); i++) {
+                char digit = octet.charAt(i);
+                if (digit < '0' || digit > '9') {
+                    return false;
+                }
+            }
+            try {
+                if (Integer.parseInt(octet) > 255) {
+                    return false;
+                }
+            } catch (NumberFormatException ex) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String formatEndpoint(String host, int port) {
+        return (host.contains(":") ? "[" + host + "]" : host) + ":" + port;
+    }
+
+    private void detachPresenceListener() {
+        PresenceService ps = presenceService;
+        Runnable listener = installedPresenceListener;
+        if (ps != null && listener != null) {
+            ps.removePresenceListener(listener);
+        }
+        installedPresenceListener = null;
+        presenceService = null;
     }
 
     /** Test hook: re-evaluates presence; must be called on the FX thread. */
@@ -327,164 +686,193 @@ public class PrivateChatController implements Initializable {
 
     @FXML
     private void handleStartListener() {
-        try {
-            PrivateChatService svc = ensureService();
-            if (!svc.isRunning()) {
-                svc.start();
-            }
-            updateListenerStatus("Listening on TCP " + svc.getPort());
-        } catch (IOException | RuntimeException e) {
-            showAlert("Failed to start TLS listener",
-                    "Could not bind the private TLS listener: " + safeMessage(e));
+        if (!hasAuthenticatedUser()) {
+            showAlert("Authentication required",
+                    "The private TLS listener starts only after authentication.");
+            return;
         }
+        PrivateChatNetworkLifecycleListener lifecycle = lifecycleProvider.getIfAvailable();
+        PrivateChatService current = lifecycle == null ? null : lifecycle.getRunningService();
+        if (current == null) {
+            updateListenerStatus("Listener unavailable — authentication lifecycle did not start it");
+            return;
+        }
+        service = current;
+        updateListenerStatus("Listening on TCP " + current.getPort());
     }
 
     @FXML
     private void handleStopListener() {
-        PrivateChatService svc = service;
-        if (svc != null) {
-            svc.stop();
-        }
-        updateListenerStatus("Stopped");
+        updateListenerStatus("Listener stops automatically on sign-out");
     }
 
     // ------------------------------------------------------------------
-    // Manual connection test (temporary; PEER_LOOKUP pending team approval)
+    // Direct TLS connection (endpoint resolved through Member 2 PEER_LOOKUP)
     // ------------------------------------------------------------------
 
     @FXML
     private void handleConnect() {
-        // Preferred path: a real PeerLookupGateway bean (Member 2 PEER_LOOKUP)
-        // plus a selected recipient. Falls back to manual host/port entry.
+        // This action displays a validated endpoint; sends perform a fresh
+        // lookup in PrivateChatService before opening their TLS connection.
         PeerLookupGateway gateway = lookupProvider.getIfAvailable();
         String recipient = recipientUserId;
         if (gateway != null && recipient != null) {
-            lookupAndConnect(gateway, recipient);
+            lookupRecipientEndpoint(gateway, recipient);
+            return;
+        }
+        showAlert("Private transfer unavailable",
+                "The peer lookup service is unavailable, so the recipient endpoint cannot be resolved.");
+    }
+
+    @FXML
+    private void handleVerifyPeer() {
+        PeerStatus peer = selectedOnlinePeer();
+        UserSession user = currentUser();
+        PrivateChatService currentService = service;
+        if (peer == null || user == null || currentService == null
+                || !currentService.isRunning()) {
+            setConnectionStatus("An online recipient and running private-chat service are required");
+            updateActionAvailability();
+            return;
+        }
+        if (currentService.hasPinnedPeerIdentity(peer.userId())) {
+            setConnectionStatus("Recipient certificate is already pinned");
+            updateActionAvailability();
             return;
         }
 
-        if (hostField == null || portField == null) {
-            showAlert("Manual connection unavailable",
-                    "Manual connection controls are hidden in the final Direct Chats UI.");
-            return;
-        }
-        String host = hostField.getText() == null ? "" : hostField.getText().trim();
-        String portText = portField.getText() == null ? "" : portField.getText().trim();
-
-        if (host.isEmpty()) {
-            showAlert("Missing host", "Enter the remote peer's host address.");
-            return;
-        }
-        int port;
-        try {
-            port = Integer.parseInt(portText);
-            if (port <= 0 || port > 65535) {
-                throw new NumberFormatException();
-            }
-        } catch (NumberFormatException e) {
-            showAlert("Invalid port", "Enter a TCP port between 1 and 65535.");
-            return;
-        }
-
-        new Thread(() -> {
-            try {
-                PrivateChatService svc = ensureService();
-                if (!svc.isRunning()) {
-                    svc.start(); // outbound connect requires a running service
-                }
-                SSLSocket socket = svc.connectToPeer(host, port);
+        String recipientId = peer.userId();
+        transferInProgress = true;
+        updateActionAvailability();
+        setConnectionStatus("Verifying recipient certificate over TLS; no message will be sent");
+        currentService.verifyPeerIdentity(recipientId).whenComplete((ignored, error) ->
                 runOnFxThread(() -> {
-                    tlsChannelOpen = true;
-                    setTlsBadgeOpen();
-                    setConnectionStatus(
-                            "TLS channel open to " + host + ":" + port
-                                    + " — peer identity NOT verified (trust policy pending)");
-                });
-            } catch (Exception e) {
-                runOnFxThread(() -> {
-                    onConnectAttemptFailed();
-                    showAlert("Connection failed",
-                            "Could not establish a TLS connection to " + host + ":" + port
-                                    + ".\n" + safeMessage(e));
-                });
-            }
-        }, "PrivateChat-ManualConnect").start();
+                    transferInProgress = false;
+                    if (disposed || !recipientId.equals(recipientUserId)) {
+                        updateActionAvailability();
+                        return;
+                    }
+                    if (error != null) {
+                        setConnectionStatus("Peer identity verification failed: "
+                                + safeMessage(unwrapLookupError(error)));
+                        updateDisconnectedIdentityBadge(recipientId, currentService);
+                    } else {
+                        setIdentityPinnedDisconnectedBadge();
+                        setConnectionStatus(
+                                "Peer identity verified and pinned; no TLS channel is open");
+                    }
+                    updateActionAvailability();
+                }));
     }
 
     /**
-     * PEER_LOOKUP path (Member 2 contract pending): resolves the selected
-     * recipient's endpoint through {@link PeerLookupGateway}, validates it,
-     * then opens a direct TLS connection. Stale responses are discarded via
-     * {@link #lookupGeneration} when the recipient changes mid-flight.
+     * Resolves the selected recipient through {@link PeerLookupGateway} away
+     * from the JavaFX thread and validates the returned address for display.
+     * Stale responses are discarded when the selected recipient changes
+     * mid-flight. Endpoint discovery does not open a TLS connection.
      */
-    private void lookupAndConnect(PeerLookupGateway gateway, String recipient) {
+    private void lookupRecipientEndpoint(PeerLookupGateway gateway, String recipient) {
         int generation = ++lookupGeneration;
-        runOnFxThread(() -> setConnectionStatus("Looking up " + recipient + "…"));
-        try {
-            gateway.lookup(recipient).whenComplete((endpoint, error) -> {
-                if (generation != lookupGeneration || !recipient.equals(recipientUserId)) {
-                    return; // stale: recipient changed while lookup was in flight
-                }
-                if (error != null) {
-                    runOnFxThread(() -> {
-                        setConnectionStatus("Lookup failed");
-                        showAlert("Recipient lookup failed",
-                                "Could not resolve " + recipient + ": " + safeMessage(error));
-                    });
+        runOnFxThread(() -> {
+            if (isCurrentLookup(generation, recipient)) {
+                clearDiscoveredEndpoint();
+                setConnectionStatus("Looking up " + recipient + " via TCP 5000…");
+            }
+        });
+
+        Thread lookupThread = new Thread(() -> {
+            try {
+                CompletableFuture<PeerEndpoint> lookup = gateway.lookup(recipient);
+                if (lookup == null) {
+                    completePeerLookup(generation, recipient, null,
+                            new IllegalStateException("Lookup service returned no result"));
                     return;
                 }
-                if (endpoint == null || !endpoint.isPlausible()) {
-                    runOnFxThread(() -> {
-                        setConnectionStatus("Lookup failed");
-                        showAlert("Invalid lookup result",
-                                "The lookup returned no usable endpoint for " + recipient + ".");
-                    });
-                    return;
-                }
-                runOnFxThread(() -> {
-                    if (hostField != null) {
-                        hostField.setText(endpoint.host());
-                    }
-                    if (portField != null) {
-                        portField.setText(String.valueOf(endpoint.tlsPort()));
-                    }
-                    setConnectionStatus("Endpoint found: " + endpoint.host()
-                            + ":" + endpoint.tlsPort() + " — connecting…");
-                });
-                connectToEndpoint(endpoint.host(), endpoint.tlsPort());
-            });
-        } catch (RuntimeException e) {
-            runOnFxThread(() -> {
-                setConnectionStatus("Lookup failed");
-                showAlert("Recipient lookup failed", safeMessage(e));
-            });
-        }
+                lookup.orTimeout(5, TimeUnit.SECONDS)
+                        .whenComplete((endpoint, error) ->
+                                completePeerLookup(generation, recipient, endpoint, error));
+            } catch (RuntimeException e) {
+                completePeerLookup(generation, recipient, null, e);
+            }
+        }, "PrivateChat-PeerLookup");
+        lookupThread.setDaemon(true);
+        lookupThread.start();
     }
 
-    private void connectToEndpoint(String host, int port) {
-        new Thread(() -> {
-            try {
-                PrivateChatService svc = ensureService();
-                if (!svc.isRunning()) {
-                    svc.start();
-                }
-                svc.connectToPeer(host, port);
-                runOnFxThread(() -> {
-                    tlsChannelOpen = true;
-                    setTlsBadgeOpen();
-                    setConnectionStatus(
-                            "TLS channel open to " + host + ":" + port
-                                    + " — peer identity NOT verified (trust policy pending)");
-                });
-            } catch (Exception e) {
-                runOnFxThread(() -> {
-                    onConnectAttemptFailed();
-                    showAlert("Connection failed",
-                            "Could not establish a TLS connection to " + host + ":" + port
-                                    + ".\n" + safeMessage(e));
-                });
+    private void completePeerLookup(int generation,
+                                    String recipient,
+                                    PeerEndpoint endpoint,
+                                    Throwable error) {
+        Throwable cause = unwrapLookupError(error);
+        runOnFxThread(() -> {
+            if (!isCurrentLookup(generation, recipient)) {
+                return;
             }
-        }, "PrivateChat-PeerConnect").start();
+            if (cause != null) {
+                clearDiscoveredEndpoint();
+                setConnectionStatus(lookupFailureStatus(cause));
+                return;
+            }
+            if (!hasValidEndpoint(endpoint)) {
+                clearDiscoveredEndpoint();
+                setConnectionStatus("Peer lookup returned an invalid endpoint");
+                return;
+            }
+
+            PresenceService currentPresence = presenceProvider.getIfAvailable();
+            PeerStatus status = currentPresence == null
+                    ? null : currentPresence.getPeerStatus(recipient).orElse(null);
+            if (status == null || !recipient.equals(status.userId())) {
+                clearDiscoveredEndpoint();
+                setConnectionStatus("Current peer presence unavailable; lookup endpoint was not used");
+                return;
+            }
+            if (!status.online()) {
+                clearDiscoveredEndpoint();
+                setConnectionStatus("Recipient is offline");
+                return;
+            }
+            if (!hasValidEndpoint(status)
+                    || status.tlsPort() != endpoint.tlsPort()
+                    || !sameIpAddress(status.ip(), endpoint.host())) {
+                clearDiscoveredEndpoint();
+                setConnectionStatus("Lookup endpoint does not match current peer presence");
+                return;
+            }
+
+            String host = endpoint.host().trim();
+            String formattedEndpoint = formatEndpoint(host, endpoint.tlsPort());
+            if (peerEndpointLabel != null) {
+                peerEndpointLabel.setText("Endpoint: " + formattedEndpoint);
+                peerEndpointLabel.setVisible(true);
+                peerEndpointLabel.setManaged(true);
+            }
+            setConnectionStatus("Endpoint resolved via TCP 5000: " + formattedEndpoint
+                    + " — sends perform a fresh lookup before connecting");
+        });
+    }
+
+    private boolean isCurrentLookup(int generation, String recipient) {
+        return !disposed && generation == lookupGeneration && recipient.equals(recipientUserId);
+    }
+
+    private static Throwable unwrapLookupError(Throwable error) {
+        Throwable cause = error;
+        while ((cause instanceof CompletionException || cause instanceof ExecutionException)
+                && cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        return cause;
+    }
+
+    private static String lookupFailureStatus(Throwable error) {
+        if (error instanceof TimeoutException) {
+            return "Peer lookup timed out";
+        }
+        if (error instanceof IOException) {
+            return "TCP 5000 control server unavailable";
+        }
+        return "Peer lookup failed: " + safeMessage(error);
     }
 
     // ------------------------------------------------------------------
@@ -493,19 +881,46 @@ public class PrivateChatController implements Initializable {
 
     @FXML
     private void handleSend() {
-        // The Enter-key filter can invoke this even while the Send button is
-        // disabled; never echo locally while sending is unavailable.
-        if (sendP2PButton.isDisabled()) {
+        PeerStatus peer = selectedOnlinePeer();
+        UserSession user = currentUser();
+        PrivateChatService currentService = service;
+        if (!canSendPrivateTransfer() || peer == null || user == null || currentService == null) {
+            setConnectionStatus("Choose an online recipient before sending");
             return;
         }
         String text = messageInput.getText();
         if (text == null || text.isBlank()) {
             return;
         }
-        // Local echo only: this does NOT transmit or encrypt the message.
-        addMessageBubble(text.strip(), true);
+        String content = text.strip();
+        PrivateMessageHistoryService history = messageHistoryProvider.getIfAvailable();
+        if (history == null) {
+            setConnectionStatus("Private message history is unavailable; message was not sent");
+            return;
+        }
+        Label stateLabel = addMessageBubble(content, true, "Saving locally…");
         messageInput.clear();
-        messageInput.requestFocus();
+        transferInProgress = true;
+        updateActionAvailability();
+        setConnectionStatus("Resolving recipient via TCP 5000…");
+
+        CompletableFuture.supplyAsync(() ->
+                        history.recordPending(user.userId(), peer.userId(), content).getId())
+                .whenComplete((historyId, persistError) -> {
+                    if (persistError != null) {
+                        runOnFxThread(() -> {
+                            transferInProgress = false;
+                            stateLabel.setText("Not sent — local history failed: "
+                                    + safeMessage(unwrapLookupError(persistError)));
+                            setConnectionStatus("Private message was not sent because history could not be saved");
+                            updateActionAvailability();
+                        });
+                        return;
+                    }
+                    currentService.sendPrivateText(user.userId(), peer.userId(), content)
+                            .whenComplete((result, sendError) ->
+                                    finishTextSend(history, historyId, result, sendError, stateLabel));
+                });
     }
 
     @FXML
@@ -518,38 +933,74 @@ public class PrivateChatController implements Initializable {
             return;
         }
 
-        long size = file.length();
-        if (size > MAX_FILE_SIZE_BYTES) {
-            selectedFileLabel.setText("");
-            if (selectedFileCard != null) {
-                selectedFileCard.setVisible(false);
-                selectedFileCard.setManaged(false);
+        String error = selectFileForDisplay(file);
+        if (error != null) {
+            showAlert("File not selected", error);
+        }
+    }
+
+    String selectFileForDisplay(File file) {
+        String error;
+        long size = -1;
+        if (file == null) {
+            error = "Choose a readable file.";
+        } else {
+            try {
+                if (!java.nio.file.Files.isRegularFile(file.toPath())
+                        || !java.nio.file.Files.isReadable(file.toPath())) {
+                    error = "The selected item is not a readable file.";
+                } else {
+                    size = java.nio.file.Files.size(file.toPath());
+                    if (size > MAX_FILE_SIZE_BYTES) {
+                        error = "'" + file.getName() + "' is " + formatSize(size)
+                                + ", which exceeds the 25 MiB private-file limit.";
+                    } else {
+                        error = null;
+                    }
+                }
+            } catch (IOException | SecurityException ex) {
+                error = "The selected file could not be read: " + safeMessage(ex);
             }
-            showAlert("File too large",
-                    "'" + file.getName() + "' is " + formatSize(size)
-                            + ", which exceeds the 25 MB private transfer limit.");
-            return;
         }
 
-        // Selection only — no upload or transmission happens here, and the
-        // private transfer protocol is not yet approved.
-        selectedFileLabel.setText(file.getName());
+        if (error != null) {
+            clearSelectedFile();
+            if (selectedFileStatusLabel != null) {
+                selectedFileStatusLabel.setText(error);
+            }
+            if (selectedFileCard != null) {
+                selectedFileCard.setVisible(true);
+                selectedFileCard.setManaged(true);
+            }
+            return error;
+        }
+
+        if (selectedFileLabel != null) {
+            selectedFileLabel.setText(file.getName());
+            selectedFilePath = file.toPath();
+        }
         if (selectedFileStatusLabel != null) {
             selectedFileStatusLabel.setText(formatSize(size)
-                    + " • Selected • Transfer pending protocol approval");
+                    + " • Selected only • Press Send File to transfer");
         }
         if (selectedFileCard != null) {
             selectedFileCard.setVisible(true);
             selectedFileCard.setManaged(true);
         }
+        return null;
     }
 
     /**
      * Clears the selected-file UI state only — the user's file on disk is
-     * never touched. Selection was display-only (no upload state exists yet).
+     * never touched.
      */
     @FXML
     private void handleRemoveSelectedFile() {
+        clearSelectedFile();
+    }
+
+    private void clearSelectedFile() {
+        selectedFilePath = null;
         if (selectedFileLabel != null) {
             selectedFileLabel.setText("");
         }
@@ -560,68 +1011,255 @@ public class PrivateChatController implements Initializable {
             selectedFileCard.setVisible(false);
             selectedFileCard.setManaged(false);
         }
+        if (transferProgressBar != null) {
+            transferProgressBar.setProgress(0);
+            transferProgressBar.setVisible(false);
+            transferProgressBar.setManaged(false);
+        }
+        updateActionAvailability();
+    }
+
+    @FXML
+    private void handleSendFile() {
+        PeerStatus peer = selectedOnlinePeer();
+        UserSession user = currentUser();
+        PrivateChatService currentService = service;
+        Path file = selectedFilePath;
+        if (!canSendPrivateTransfer() || peer == null || user == null
+                || currentService == null || file == null) {
+            setConnectionStatus("Choose a readable file and an online recipient");
+            return;
+        }
+
+        transferInProgress = true;
+        updateActionAvailability();
+        if (transferProgressBar != null) {
+            transferProgressBar.setProgress(0);
+            transferProgressBar.setVisible(true);
+            transferProgressBar.setManaged(true);
+        }
+        selectedFileStatusLabel.setText("Resolving recipient and verifying peer identity…");
+        setConnectionStatus("Resolving recipient via TCP 5000…");
+        currentService.sendPrivateFile(user.userId(), peer.userId(), file)
+                .whenComplete((result, error) -> runOnFxThread(() -> {
+                    transferInProgress = false;
+                    if (error != null) {
+                        selectedFileStatusLabel.setText("Failed: "
+                                + safeMessage(unwrapLookupError(error)));
+                        setConnectionStatus("Private file transfer failed: "
+                                + safeMessage(unwrapLookupError(error)));
+                    } else if (result.acknowledged()) {
+                        selectedFileStatusLabel.setText(formatSize(result.transferredBytes())
+                                + " • Peer acknowledged • certificate pinned");
+                        if (transferProgressBar != null) {
+                            transferProgressBar.setProgress(1);
+                        }
+                        setConnectionStatus("Peer acknowledged file transfer");
+                    } else {
+                        selectedFileStatusLabel.setText("Peer rejected transfer: " + result.message());
+                        setConnectionStatus("Peer rejected private file transfer");
+                    }
+                    updateActionAvailability();
+                }));
+    }
+
+    private void finishTextSend(
+            PrivateMessageHistoryService history,
+            String historyId,
+            PrivateChatService.TransferResult result,
+            Throwable sendError,
+            Label stateLabel) {
+        Throwable cause = unwrapLookupError(sendError);
+        boolean delivered = cause == null && result != null && result.acknowledged();
+        String failure = cause != null ? safeMessage(cause)
+                : result == null ? "No acknowledgement received" : result.message();
+        CompletableFuture.runAsync(() -> {
+            if (delivered) {
+                history.markSent(historyId);
+            } else {
+                history.markFailed(historyId, failure);
+            }
+        }).whenComplete((ignored, historyError) -> runOnFxThread(() -> {
+            transferInProgress = false;
+            if (delivered) {
+                stateLabel.setText("Peer acknowledged — certificate pinned");
+                setConnectionStatus("Private message acknowledged by verified peer certificate");
+            } else {
+                String detail = historyError != null
+                        ? failure + "; history update failed"
+                        : failure;
+                stateLabel.setText("Failed: " + detail);
+                setConnectionStatus("Private message failed: " + detail);
+            }
+            updateActionAvailability();
+        }));
+    }
+
+    private void updateTransferProgress(PrivateChatService.TransferProgress progress) {
+        String transferName = progress.fileName() == null ? "private text" : progress.fileName();
+        String detail = transferName + ": " + formatSize(progress.transferredBytes())
+                + " / " + formatSize(progress.totalBytes());
+        if (progress.direction() == PrivateChatService.TransferDirection.OUTBOUND
+                && progress.type() == PrivateFrame.TransferType.FILE) {
+            if (selectedFileStatusLabel != null) {
+                selectedFileStatusLabel.setText("Sending " + detail);
+            }
+            if (transferProgressBar != null) {
+                double ratio = progress.totalBytes() == 0 ? 0
+                        : (double) progress.transferredBytes() / progress.totalBytes();
+                transferProgressBar.setProgress(Math.min(1, ratio));
+                transferProgressBar.setVisible(true);
+                transferProgressBar.setManaged(true);
+            }
+        } else if (progress.direction() == PrivateChatService.TransferDirection.INBOUND) {
+            setConnectionStatus("Receiving " + detail + " — peer certificate pinned");
+        }
+    }
+
+    private void persistAndDisplayReceivedText(String senderId, String text) {
+        UserSession user = currentUser();
+        if (senderId == null || senderId.isBlank() || text == null || text.isBlank()
+                || user == null || user.userId() == null) {
+            runOnFxThread(() -> setConnectionStatus("Received private text with invalid metadata"));
+            return;
+        }
+        PrivateMessageHistoryService history = messageHistoryProvider.getIfAvailable();
+        if (history == null) {
+            runOnFxThread(() -> {
+                if (senderId.equals(recipientUserId)) {
+                    addMessageBubble(text, false, "Received — sender certificate pinned");
+                }
+                setConnectionStatus("Received message from sender " + senderId
+                        + "; local history unavailable");
+            });
+            return;
+        }
+        CompletableFuture.runAsync(() -> history.recordReceived(senderId, user.userId(), text))
+                .whenComplete((ignored, error) -> runOnFxThread(() -> {
+                    if (!senderId.equals(recipientUserId)) {
+                        setConnectionStatus("Received message from sender " + senderId);
+                        return;
+                    }
+                    addMessageBubble(text, false, error == null
+                            ? "Received — sender certificate pinned"
+                            : "Received — history save failed");
+                    setConnectionStatus(error == null
+                            ? "Private text received — sender certificate pinned"
+                            : "Private text received but history save failed: "
+                                    + safeMessage(unwrapLookupError(error)));
+                }));
     }
 
     // ------------------------------------------------------------------
-    // Service listener — all callbacks marshalled to the FX thread
+    // Service listener — persistence stays off FX; UI updates are marshalled.
     // ------------------------------------------------------------------
 
-    private synchronized PrivateChatService ensureService() throws IOException {
-        PrivateChatService svc = service;
-        if (svc == null) {
-            svc = serviceProvider.getObject();
-            if (!listenerRegistered) {
-                installServiceListener(svc);
-                listenerRegistered = true;
-            }
-            service = svc;
+    private void attachToAuthenticatedService() {
+        if (!hasAuthenticatedUser()) {
+            return;
         }
-        return svc;
+        PrivateChatNetworkLifecycleListener lifecycle = lifecycleProvider.getIfAvailable();
+        PrivateChatService existing = lifecycle == null ? null : lifecycle.getRunningService();
+        if (existing != null) {
+            synchronized (this) {
+                service = existing;
+                if (!listenerRegistered) {
+                    installServiceListener(existing);
+                    listenerRegistered = true;
+                }
+            }
+            updateIdentityBadgeForSelectedRecipient();
+            updateActionAvailability();
+        }
+    }
+
+    private boolean hasAuthenticatedUser() {
+        SessionProvider sessions = sessionProvider.getIfAvailable();
+        return sessions != null && sessions.getCurrentUser().isPresent();
     }
 
     private void installServiceListener(PrivateChatService svc) {
-        PrivateChatService.Listener listener = new PrivateChatService.Listener() {
+        PrivateChatService.StatusListener listener = new PrivateChatService.StatusListener() {
             @Override public void onConnectionOpened(SSLSocket socket) {
                 String endpoint = socket.getInetAddress().getHostAddress() + ":" + socket.getPort();
                 runOnFxThread(() -> {
                     tlsChannelOpen = true;
-                    peerEndpointLabel.setText(endpoint);
                     setTlsBadgeOpen();
-                    setConnectionStatus(
-                            "Connected to " + endpoint
-                                    + " — TLS channel open; peer identity NOT verified");
+                    setConnectionStatus("TLS connected to " + endpoint + " — verifying peer certificate");
+                    updateActionAvailability();
+                });
+            }
+
+            @Override public CompletableFuture<Boolean> requestPeerTrust(
+                    String claimedUserId, String fingerprint, String previousFingerprint) {
+                return requestPeerTrustApproval(claimedUserId, fingerprint, previousFingerprint);
+            }
+
+            @Override public void onPeerIdentityVerified(
+                    SSLSocket socket, String userId, String fingerprint) {
+                if (socket != null && userId != null && !userId.isBlank()) {
+                    verifiedPeerBySocket.put(socket, userId);
+                }
+                runOnFxThread(() -> {
+                    if (!disposed && userId != null && userId.equals(recipientUserId)) {
+                        setTlsBadgeVerified();
+                        setConnectionStatus("Peer certificate pinned for " + userId);
+                    }
                 });
             }
 
             @Override public void onConnectionClosed(SSLSocket socket) {
                 runOnFxThread(() -> {
+                    String verifiedPeerId = null;
+                    if (socket != null) {
+                        verifiedPeerId = verifiedPeerBySocket.remove(socket);
+                    }
                     tlsChannelOpen = false;
-                    setTlsBadgeDisconnected();
-                    setConnectionStatus("Connection closed");
+                    if (verifiedPeerId != null
+                            && verifiedPeerId.equals(recipientUserId)
+                            && svc.hasPinnedPeerIdentity(verifiedPeerId)) {
+                        setIdentityPinnedDisconnectedBadge();
+                    } else {
+                        setTlsBadgeDisconnected();
+                    }
+                    updateActionAvailability();
                 });
             }
 
-            @Override public void onTransferInit(SSLSocket socket, PrivateFrame frame) {
-                String meta = "type=" + frame.getTransferType()
-                        + ", declaredSize=" + frame.getFileSizeBytes() + " bytes";
-                runOnFxThread(() -> setConnectionStatus("Incoming transfer: " + meta));
-            }
-
-            @Override public void onDataChunk(SSLSocket socket, PrivateFrame frame) {
-                runOnFxThread(() -> appendStatusNote(
-                        "Encrypted payload chunk received (seq " + frame.getSequenceNumber() + ")"));
-            }
-
-            @Override public void onTransferAck(SSLSocket socket, PrivateFrame frame) {
+            @Override public void onTransferInit(SSLSocket socket,
+                                                 PrivateChatService.TransferSummary summary) {
+                String meta = "type=" + summary.type()
+                        + ", declaredSize=" + summary.declaredSizeBytes() + " bytes";
                 runOnFxThread(() -> setConnectionStatus(
-                        "Transfer ACK received: " + frame.getStatus()));
+                        "Incoming private transfer (" + meta + ") — peer certificate pinned"));
             }
 
-            @Override public void onTransferComplete(SSLSocket socket, PrivateFrame initFrame,
+            @Override public void onTransferAck(SSLSocket socket, PrivateFrame.AckStatus status) {
+                runOnFxThread(() -> setConnectionStatus(
+                        "Peer ACK received: " + status + " — certificate pinned"));
+            }
+
+            @Override public void onTransferComplete(SSLSocket socket,
+                                                   PrivateFrame.TransferType type,
                                                    long totalBytes) {
                 runOnFxThread(() -> setConnectionStatus(
-                        "Transfer finished — " + totalBytes
-                                + " encrypted payload bytes observed (not plaintext)"));
+                        "TLS transfer finished (" + type + ") with pinned peer certificate"));
+            }
+
+            @Override public void onTransferProgress(
+                    SSLSocket socket, PrivateChatService.TransferProgress progress) {
+                runOnFxThread(() -> updateTransferProgress(progress));
+            }
+
+            @Override public void onPrivateTextReceived(
+                    SSLSocket socket, String senderId, String text) {
+                persistAndDisplayReceivedText(senderId, text);
+            }
+
+            @Override public void onPrivateFileReceived(
+                    SSLSocket socket, PrivateChatService.ReceivedFileSummary summary) {
+                String senderId = socket == null ? null : verifiedPeerBySocket.get(socket);
+                saveReceivedPrivateFile(summary, senderId);
             }
 
             @Override public void onProtocolError(SSLSocket socket, String reason) {
@@ -631,8 +1269,113 @@ public class PrivateChatController implements Initializable {
                 });
             }
         };
-        svc.setListener(listener);
+        svc.setStatusListener(listener);
         installedListener = listener;
+    }
+
+    private CompletableFuture<Boolean> requestPeerTrustApproval(
+            String claimedUserId, String fingerprint, String previousFingerprint) {
+        CompletableFuture<Boolean> approval = new CompletableFuture<>();
+        runOnFxThread(() -> {
+            if (disposed || !hasAuthenticatedUser()) {
+                approval.complete(false);
+                return;
+            }
+
+            boolean replacing = previousFingerprint != null;
+            String explanation = replacing
+                    ? "The pinned certificate for this user has changed. Only replace it after "
+                            + "confirming the new fingerprint with that person through a separate trusted channel."
+                    : "This is first contact. Compare the fingerprint with this person through a "
+                            + "separate trusted channel before trusting it. A Discovery username alone "
+                            + "does not verify identity.";
+            String details = explanation + "\n\nClaimed user ID: " + claimedUserId
+                    + "\nPresented SHA-256 fingerprint:\n"
+                    + com.sharewithus.transfer.PeerTrustStore.formatFingerprint(fingerprint);
+            if (replacing) {
+                details += "\nPreviously pinned fingerprint:\n"
+                        + com.sharewithus.transfer.PeerTrustStore.formatFingerprint(previousFingerprint);
+            }
+
+            javafx.scene.control.Alert alert = new javafx.scene.control.Alert(
+                    javafx.scene.control.Alert.AlertType.CONFIRMATION);
+            alert.setTitle("Verify private-chat peer");
+            alert.setHeaderText("Certificate pin approval required");
+            alert.setContentText(details);
+            javafx.scene.control.ButtonType trustButton = new javafx.scene.control.ButtonType(
+                    replacing ? "Replace Pin" : "Trust Certificate",
+                    javafx.scene.control.ButtonBar.ButtonData.OK_DONE);
+            alert.getButtonTypes().setAll(trustButton, javafx.scene.control.ButtonType.CANCEL);
+            Window owner = resolveOwnerWindow();
+            if (owner != null) {
+                alert.initOwner(owner);
+            }
+            try {
+                approval.complete(alert.showAndWait()
+                        .map(trustButton::equals)
+                        .orElse(false));
+            } catch (RuntimeException e) {
+                approval.completeExceptionally(e);
+            }
+        });
+        return approval;
+    }
+
+    private void saveReceivedPrivateFile(
+            PrivateChatService.ReceivedFileSummary summary, String senderId) {
+        if (summary == null
+                || summary.publishedPath() == null
+                || summary.publishedPath().getFileName() == null
+                || summary.fileName() == null
+                || summary.fileName().isBlank()
+                || summary.sha256Hex() == null
+                || summary.transferId() == null
+                || summary.transferId().isBlank()) {
+            runOnFxThread(() -> setConnectionStatus(
+                    "Private file was received, but its Saved Area metadata was invalid"));
+            return;
+        }
+
+        SavedItemService savedItemService = savedItemServiceProvider.getIfAvailable();
+        if (savedItemService == null) {
+            runOnFxThread(() -> setConnectionStatus(
+                    "Private file was received, but the Saved Area service is unavailable"));
+            return;
+        }
+
+        SessionProvider sessions = sessionProvider.getIfAvailable();
+        UserSession currentUser = sessions != null ? sessions.getCurrentUser().orElse(null) : null;
+        if (currentUser == null || currentUser.userId() == null || currentUser.userId().isBlank()) {
+            runOnFxThread(() -> setConnectionStatus(
+                    "Private file was received, but cannot be saved without an authenticated local user"));
+            return;
+        }
+
+        String fileName = summary.fileName();
+        try {
+            SaveOutcome outcome = savedItemService.saveFile(
+                    currentUser.userId(),
+                    summary.transferId(),
+                    summary.publishedPath(),
+                    fileName,
+                    null,
+                    summary.sha256Hex(),
+                    "Private Chat",
+                    "Unverified peer",
+                    Instant.now());
+            String status = outcome.alreadySaved()
+                    ? "Private file is already in the Saved Area: " + fileName
+                    : "Private file saved to the Saved Area: " + fileName;
+            runOnFxThread(() -> {
+                setConnectionStatus(status);
+                if (senderId != null && senderId.equals(recipientUserId)) {
+                    addReceivedFileCard(summary);
+                }
+            });
+        } catch (RuntimeException e) {
+            runOnFxThread(() -> setConnectionStatus(
+                    "Private file was received, but Saved Area persistence failed: " + safeMessage(e)));
+        }
     }
 
     /**
@@ -643,19 +1386,35 @@ public class PrivateChatController implements Initializable {
      * listener. Safe to call multiple times and from any thread.
      */
     public void dispose() {
+        disposed = true;
+        backAction = null;
         PrivateChatService svc = service;
-        PrivateChatService.Listener listener = installedListener;
+        PrivateChatService.StatusListener listener = installedListener;
         if (svc != null && listener != null) {
-            svc.removeListener(listener);
+            svc.removeStatusListener(listener);
         }
         installedListener = null;
-        PresenceService ps = presenceService;
-        Runnable pl = installedPresenceListener;
-        if (ps != null && pl != null) {
-            ps.removePresenceListener(pl);
+        verifiedPeerBySocket.clear();
+        detachPresenceListener();
+    }
+
+    public void setBackAction(Runnable action) {
+        runOnFxThread(() -> {
+            backAction = action;
+            if (backToMembersButton != null) {
+                boolean enabled = action != null;
+                backToMembersButton.setVisible(enabled);
+                backToMembersButton.setManaged(enabled);
+            }
+        });
+    }
+
+    @FXML
+    private void handleBackToMembers() {
+        Runnable action = backAction;
+        if (action != null) {
+            action.run();
         }
-        installedPresenceListener = null;
-        presenceService = null;
     }
 
     // ------------------------------------------------------------------
@@ -697,8 +1456,29 @@ public class PrivateChatController implements Initializable {
      */
     private void setTlsBadgeOpen() {
         if (securityBadgeLabel != null) {
-            securityBadgeLabel.setText("Direct P2P • TLS Channel Open");
+            securityBadgeLabel.setText("TLS Channel Open • Verifying Peer");
             applySecurityBadgeStyle("private-chat-status-connected");
+        }
+        showSecurityBanner(
+                "Direct TLS channel open — verifying recipient",
+                "Traffic is encrypted in transit. Confirm the recipient certificate before trusting this identity.",
+                "private-chat-security-banner-pending");
+        if (secureConnectionIcon != null) {
+            secureConnectionIcon.setText("!");
+        }
+    }
+
+    private void setTlsBadgeVerified() {
+        if (securityBadgeLabel != null) {
+            securityBadgeLabel.setText("TLS + Peer Certificate Pinned");
+            applySecurityBadgeStyle("private-chat-status-connected");
+        }
+        showSecurityBanner(
+                "Verified direct TLS connection",
+                "Private traffic is sent directly between peers; the room host is not part of this connection.",
+                "private-chat-security-banner-verified");
+        if (secureConnectionIcon != null) {
+            secureConnectionIcon.setText("✓");
         }
     }
 
@@ -720,12 +1500,62 @@ public class PrivateChatController implements Initializable {
             securityBadgeLabel.setText("Direct P2P • Disconnected");
             applySecurityBadgeStyle("private-chat-status-disconnected");
         }
+        hideSecurityBanner();
+    }
+
+    private void setIdentityPinnedDisconnectedBadge() {
+        tlsChannelOpen = false;
+        if (securityBadgeLabel != null) {
+            securityBadgeLabel.setText("Peer Identity Pinned • TLS Disconnected");
+            applySecurityBadgeStyle("private-chat-status-identity-pinned");
+        }
+        hideSecurityBanner();
+    }
+
+    private void updateIdentityBadgeForSelectedRecipient() {
+        PrivateChatService currentService = service;
+        String selectedUserId = recipientUserId;
+        if (currentService != null && selectedUserId != null
+                && currentService.hasPinnedPeerIdentity(selectedUserId)) {
+            setIdentityPinnedDisconnectedBadge();
+        }
+    }
+
+    private void updateDisconnectedIdentityBadge(
+            String userId, PrivateChatService currentService) {
+        if (currentService.hasPinnedPeerIdentity(userId)) {
+            setIdentityPinnedDisconnectedBadge();
+        } else {
+            setTlsBadgeDisconnected();
+        }
     }
 
     private void setTlsBadgePending() {
         if (securityBadgeLabel != null) {
-            securityBadgeLabel.setText("Direct P2P • Encryption Pending");
+            securityBadgeLabel.setText("Security Pending • Identity Unverified");
             applySecurityBadgeStyle("private-chat-status-pending");
+        }
+        hideSecurityBanner();
+    }
+
+    private void showSecurityBanner(String title, String detail, String styleClass) {
+        if (secureConnectionBanner == null) {
+            return;
+        }
+        secureConnectionTitle.setText(title);
+        secureConnectionDetail.setText(detail);
+        secureConnectionBanner.getStyleClass().removeAll(
+                "private-chat-security-banner-pending",
+                "private-chat-security-banner-verified");
+        secureConnectionBanner.getStyleClass().add(styleClass);
+        secureConnectionBanner.setVisible(true);
+        secureConnectionBanner.setManaged(true);
+    }
+
+    private void hideSecurityBanner() {
+        if (secureConnectionBanner != null) {
+            secureConnectionBanner.setVisible(false);
+            secureConnectionBanner.setManaged(false);
         }
     }
 
@@ -778,9 +1608,9 @@ public class PrivateChatController implements Initializable {
         });
     }
 
-    /** Displays a message received from the remote peer (future backend hook). */
+    /** Displays a message received from the active private transfer service. */
     public void addReceivedMessage(String text) {
-        runOnFxThread(() -> addMessageBubble(text, false));
+        runOnFxThread(() -> addMessageBubble(text, false, "Received — peer certificate pinned"));
     }
 
     // ------------------------------------------------------------------
@@ -788,11 +1618,18 @@ public class PrivateChatController implements Initializable {
     // ------------------------------------------------------------------
 
     private void addMessageBubble(String text, boolean isLocal) {
+        addMessageBubble(text, isLocal, isLocal ? "Local message" : "Received");
+    }
+
+    private Label addMessageBubble(String text, boolean isLocal, String status) {
         String timestamp = LocalTime.now().format(TIME_FORMAT);
 
         Label bubble = new Label(text);
         bubble.setWrapText(true);
-        bubble.setMaxWidth(480);
+        // A wrapping Label reports pref width = maxWidth, so cap by text
+        // length (~9px/char at this font size) to keep bubbles hugging short
+        // messages while still wrapping long ones at 480px.
+        bubble.setMaxWidth(Math.min(480, Math.max(90, text.length() * 9L)));
         if (isLocal) {
             bubble.setStyle("-fx-padding: 8 14; -fx-background-color: #3B82F6;"
                     + " -fx-text-fill: #F8FAFC; -fx-background-radius: 10;");
@@ -802,10 +1639,12 @@ public class PrivateChatController implements Initializable {
                     + " -fx-border-width: 1; -fx-border-radius: 10;");
         }
 
-        Label meta = new Label((isLocal ? "You" : "Peer") + " · " + timestamp);
+        Label meta = new Label((isLocal ? "You" : "Peer") + " · " + timestamp
+                + " · " + status);
         meta.setStyle("-fx-font-size: 11px; -fx-text-fill: #64748B;");
 
         VBox bubbleBox = new VBox(2, bubble, meta);
+        bubbleBox.setMaxWidth(480);
         bubbleBox.setAlignment(isLocal ? Pos.CENTER_RIGHT : Pos.CENTER_LEFT);
         if (isLocal) {
             meta.setAlignment(Pos.CENTER_RIGHT);
@@ -815,6 +1654,65 @@ public class PrivateChatController implements Initializable {
         row.setAlignment(isLocal ? Pos.CENTER_RIGHT : Pos.CENTER_LEFT);
         HBox.setHgrow(row, Priority.ALWAYS);
 
+        if (emptyStateLabel != null && emptyStateLabel.isVisible()) {
+            emptyStateLabel.setVisible(false);
+            emptyStateLabel.setManaged(false);
+        }
+        messagesContainer.getChildren().add(row);
+        scrollToBottom();
+        return meta;
+    }
+
+    private void addReceivedFileCard(PrivateChatService.ReceivedFileSummary summary) {
+        String fileNameText = summary.fileName();
+        int extensionStart = fileNameText.lastIndexOf('.');
+        String fileTypeText = extensionStart > 0
+                ? fileNameText.substring(extensionStart + 1).toUpperCase(java.util.Locale.ROOT)
+                : "FILE";
+        Label fileType = new Label(fileTypeText);
+        fileType.setStyle("-fx-background-color: #123B3A; -fx-text-fill: #6EE7B7;"
+                + " -fx-background-radius: 6; -fx-padding: 6 8; -fx-font-size: 10px;"
+                + " -fx-font-weight: bold;");
+
+        Label fileName = new Label(fileNameText);
+        fileName.setWrapText(true);
+        fileName.setStyle("-fx-text-fill: #F8FAFC; -fx-font-size: 12px; -fx-font-weight: bold;");
+
+        Label fileSize;
+        try {
+            fileSize = new Label(formatSize(java.nio.file.Files.size(summary.publishedPath()))
+                    + " · Received securely");
+        } catch (IOException e) {
+            setConnectionStatus("Private file was received, but its size could not be read: "
+                    + safeMessage(e));
+            fileSize = new Label("Received securely");
+        }
+        fileSize.setStyle("-fx-text-fill: #94A3B8; -fx-font-size: 10px;");
+
+        Label integrity = new Label("● SHA-256 OK");
+        integrity.setStyle("-fx-text-fill: #4ADE80; -fx-font-size: 10px; -fx-font-weight: bold;");
+
+        Label completion = new Label("Transfer complete · File integrity verified");
+        completion.setStyle("-fx-text-fill: #4ADE80; -fx-font-size: 10px;");
+
+        VBox details = new VBox(3, fileName, fileSize);
+        HBox.setHgrow(details, Priority.ALWAYS);
+        HBox heading = new HBox(10, fileType, details, integrity);
+        heading.setAlignment(Pos.CENTER_LEFT);
+        javafx.scene.control.ProgressBar progress = new javafx.scene.control.ProgressBar(1);
+        progress.setMaxWidth(Double.MAX_VALUE);
+        progress.setPrefHeight(4);
+        progress.setStyle("-fx-accent: #22C55E;");
+        VBox card = new VBox(7, heading, progress, completion);
+        card.setMaxWidth(420);
+        card.setStyle("-fx-background-color: #112A32; -fx-border-color: #166534;"
+                + " -fx-border-width: 1; -fx-border-radius: 9; -fx-background-radius: 9;"
+                + " -fx-padding: 10;");
+        card.getStyleClass().add("private-chat-file-message");
+
+        HBox row = new HBox(card);
+        row.setAlignment(Pos.CENTER_LEFT);
+        HBox.setHgrow(row, Priority.ALWAYS);
         if (emptyStateLabel != null && emptyStateLabel.isVisible()) {
             emptyStateLabel.setVisible(false);
             emptyStateLabel.setManaged(false);

@@ -101,8 +101,19 @@ class PrivateChatServiceTest {
         PrivateTlsPeer peer = new PrivateTlsPeer(0, peerCodec, testSslContext);
         PrivateChatService service = new PrivateChatService(peer, appProperties);
         services.add(service);
+        installTestTrustApproval(service);
         service.start();
         return service;
+    }
+
+    private static void installTestTrustApproval(PrivateChatService service) {
+        service.setStatusListener(new PrivateChatService.StatusListener() {
+            @Override
+            public java.util.concurrent.CompletableFuture<Boolean> requestPeerTrust(
+                    String claimedUserId, String fingerprint, String previousFingerprint) {
+                return java.util.concurrent.CompletableFuture.completedFuture(true);
+            }
+        });
     }
 
     private static PrivateFrame textInit(String senderId, long sizeBytes) {
@@ -138,14 +149,20 @@ class PrivateChatServiceTest {
         final CountDownLatch errorLatch = new CountDownLatch(1);
         final CountDownLatch openedLatch = new CountDownLatch(1);
         final CountDownLatch closedLatch = new CountDownLatch(1);
+        final CountDownLatch receivedFileLatch = new CountDownLatch(1);
         final List<PrivateFrame> inits = new CopyOnWriteArrayList<>();
         final List<PrivateFrame> chunks = new CopyOnWriteArrayList<>();
         final List<PrivateFrame> acks = new CopyOnWriteArrayList<>();
         final AtomicInteger completeCount = new AtomicInteger();
         final AtomicInteger chunkCount = new AtomicInteger();
+        final AtomicInteger receivedFileCount = new AtomicInteger();
         final AtomicLong lastTotalBytes = new AtomicLong(-1);
         final AtomicReference<SSLSocket> lastSocket = new AtomicReference<>();
         final AtomicReference<String> lastError = new AtomicReference<>();
+        final AtomicReference<Path> receivedFilePath = new AtomicReference<>();
+        final AtomicReference<PrivateFrame> receivedFileInit = new AtomicReference<>();
+        final AtomicReference<String> receivedTransferId = new AtomicReference<>();
+        final AtomicInteger completeCountAtFileCallback = new AtomicInteger();
 
         @Override public void onConnectionOpened(SSLSocket socket) {
             lastSocket.set(socket);
@@ -172,6 +189,15 @@ class PrivateChatServiceTest {
             completeCount.incrementAndGet();
             lastTotalBytes.set(totalBytes);
             completeLatch.countDown();
+        }
+        @Override public void onPrivateFileReceived(SSLSocket socket, PrivateFrame initFrame,
+                                                    Path publishedPath, String transferId) {
+            receivedFileInit.set(initFrame);
+            receivedFilePath.set(publishedPath);
+            receivedTransferId.set(transferId);
+            completeCountAtFileCallback.set(completeCount.get());
+            receivedFileCount.incrementAndGet();
+            receivedFileLatch.countDown();
         }
         @Override public void onProtocolError(SSLSocket socket, String reason) {
             lastError.set(reason);
@@ -355,6 +381,7 @@ class PrivateChatServiceTest {
     @Test
     @DisplayName("oversize FILE TRANSFER_INIT is rejected on both send and receive; TEXT is unrestricted")
     void transferInit_oversizeRejected() throws Exception {
+        appProperties.getFiles().setMaxSizeBytes(Long.MAX_VALUE);
         // Receiver uses an uncapped codec so the oversize FILE frame reaches
         // service dispatch (the standard codec enforces the limit at decode).
         PrivateFrameCodec uncappedCodec = new PrivateFrameCodec(Long.MAX_VALUE);
@@ -365,7 +392,7 @@ class PrivateChatServiceTest {
         PrivateChatService sender = newService();
         SSLSocket socket = sender.connectToPeer("127.0.0.1", receiver.getPort());
 
-        long tooBig = appProperties.getFiles().getMaxSizeBytes() + 1;
+        long tooBig = PrivateFileTransfer.MAX_FILE_SIZE_BYTES + 1;
         PrivateFrame bigFileInit = PrivateFrame.init(PrivateFrame.TransferType.FILE,
                 "dave", "big.bin", tooBig, TEST_SHA256, TEST_KEY_PLACEHOLDER);
 
@@ -511,6 +538,74 @@ class PrivateChatServiceTest {
             Thread.sleep(20);
         }
         assertThat(sender.activeConnectionCount()).isEqualTo(0);
+    }
+
+    @Test
+    @DisplayName("accepted inbound connection state is removed after an interrupted transfer")
+    void inboundConnection_cleanupOnInterruptedTransfer() throws Exception {
+        PrivateChatService receiver = newService();
+        RecordingListener receiverListener = new RecordingListener();
+        receiver.setListener(receiverListener);
+        PrivateChatService sender = newService();
+        SSLSocket outbound = sender.connectToPeer("127.0.0.1", receiver.getPort());
+        await(receiverListener.openedLatch);
+
+        PrivateFrame init = PrivateFrame.init(PrivateFrame.TransferType.FILE, "alice",
+                "interrupted.bin", 12L, TEST_SHA256, TEST_KEY_PLACEHOLDER);
+        sender.sendFrame(outbound, init);
+        await(receiverListener.initLatch);
+        SSLSocket inbound = receiverListener.lastSocket.get();
+        assertThat(receiver.activeConnectionCount()).isEqualTo(1);
+        assertThat(receiver.hasPendingInboundTransfer(inbound)).isTrue();
+
+        outbound.close();
+        await(receiverListener.closedLatch);
+
+        assertThat(receiver.activeConnectionCount()).isZero();
+        assertThat(receiver.hasPendingInboundTransfer(inbound)).isFalse();
+        assertThat(receiverListener.receivedFileCount.get()).isZero();
+    }
+
+    @Test
+    @DisplayName("malformed frame closes and removes accepted inbound connection state")
+    void inboundConnection_cleanupOnMalformedFrame() throws Exception {
+        PrivateChatService receiver = newService();
+        RecordingListener receiverListener = new RecordingListener();
+        receiver.setListener(receiverListener);
+        PrivateChatService sender = newService();
+        SSLSocket outbound = sender.connectToPeer("127.0.0.1", receiver.getPort());
+        await(receiverListener.openedLatch);
+
+        outbound.getOutputStream().write(new byte[]{0, 0, 0, 0});
+        outbound.getOutputStream().flush();
+        await(receiverListener.closedLatch);
+
+        assertThat(receiver.activeConnectionCount()).isZero();
+        assertThat(receiverListener.initLatch.getCount()).isEqualTo(1);
+        assertThat(receiverListener.receivedFileCount.get()).isZero();
+    }
+
+    @Test
+    @DisplayName("inbound transfer timeout removes accepted connection and pending state")
+    void inboundConnection_timeoutClearsPendingTransfer() throws Exception {
+        appProperties.getSecurity().setTransferTimeoutMs(250);
+        PrivateChatService receiver = newService();
+        RecordingListener receiverListener = new RecordingListener();
+        receiver.setListener(receiverListener);
+        PrivateChatService sender = newService();
+        SSLSocket outbound = sender.connectToPeer("127.0.0.1", receiver.getPort());
+        await(receiverListener.openedLatch);
+        sender.sendFrame(outbound, PrivateFrame.init(PrivateFrame.TransferType.FILE, "alice",
+                "timeout.bin", 8L, TEST_SHA256, TEST_KEY_PLACEHOLDER));
+        await(receiverListener.initLatch);
+        SSLSocket inbound = receiverListener.lastSocket.get();
+        assertThat(receiver.hasPendingInboundTransfer(inbound)).isTrue();
+
+        await(receiverListener.closedLatch);
+
+        assertThat(receiver.activeConnectionCount()).isZero();
+        assertThat(receiver.hasPendingInboundTransfer(inbound)).isFalse();
+        assertThat(receiverListener.receivedFileCount.get()).isZero();
     }
 
     @Test
@@ -689,6 +784,7 @@ class PrivateChatServiceTest {
             PrivateChatService receiver = new PrivateChatService(
                     new PrivateTlsPeer(0, codec, testSslContext), appProperties);
             services.add(receiver);
+            installTestTrustApproval(receiver);
             RecordingListener receiverListener = new RecordingListener();
             receiver.setListener(receiverListener);
 
@@ -903,6 +999,7 @@ class PrivateChatServiceTest {
         };
         PrivateChatService receiver = new PrivateChatService(slowPeer, appProperties);
         services.add(receiver);
+        installTestTrustApproval(receiver);
         RecordingListener receiverListener = new RecordingListener();
         receiver.setListener(receiverListener);
 
@@ -1044,7 +1141,7 @@ class PrivateChatServiceTest {
         // Wire carries a fresh 12-byte IV and ciphertext, not plaintext.
         assertThat(received.getIv()).hasSize(12);
         assertThat(received.getEncryptedPayload()).isNotEqualTo(plaintext);
-        assertThat(receiver.decryptChunk(received, receiverSession))
+        assertThat(receiver.decryptChunkUnverified(received, receiverSession))
                 .isEqualTo(plaintext);
     }
 
@@ -1062,7 +1159,7 @@ class PrivateChatServiceTest {
         PrivateFrame frame = PrivateFrame.chunk(0, encrypted.iv(), encrypted.ciphertext());
 
         PrivateChatService service = newServiceUnchecked();
-        assertThatThrownBy(() -> service.decryptChunk(frame, wrongKeySession))
+        assertThatThrownBy(() -> service.decryptChunkUnverified(frame, wrongKeySession))
                 .isInstanceOf(GeneralSecurityException.class);
     }
 
@@ -1080,7 +1177,7 @@ class PrivateChatServiceTest {
         PrivateFrame frame = PrivateFrame.chunk(0, encrypted.iv(), tampered);
 
         PrivateChatService service = newServiceUnchecked();
-        assertThatThrownBy(() -> service.decryptChunk(frame, session))
+        assertThatThrownBy(() -> service.decryptChunkUnverified(frame, session))
                 .isInstanceOf(GeneralSecurityException.class);
     }
 
@@ -1107,7 +1204,7 @@ class PrivateChatServiceTest {
 
         PrivateFrame init = PrivateFrame.init(PrivateFrame.TransferType.FILE, "alice",
                 "payload.bin", content.length, sha, new byte[]{0x01});
-        sender.sendEncryptedFile(socket, senderSession, init, source);
+        sender.sendEncryptedFileUnverified(socket, senderSession, init, source);
 
         await(receiverListener.initLatch);
         // Wait until all chunks arrived (3 chunks for 100 KB @ 48 KB).
@@ -1121,7 +1218,7 @@ class PrivateChatServiceTest {
         PrivateFileTransfer.Reassembler reassembler = PrivateFileTransfer.Reassembler.begin(
                 tempDir.resolve("out"), "payload.bin", content.length, sha, 25L * 1024 * 1024);
         for (PrivateFrame chunkFrame : receiverListener.chunks) {
-            receiver.acceptEncryptedChunk(chunkFrame, receiverSession, reassembler);
+            receiver.acceptEncryptedChunkUnverified(chunkFrame, receiverSession, reassembler);
         }
         Path published = reassembler.complete();
         assertThat(java.nio.file.Files.readAllBytes(published)).isEqualTo(content);
@@ -1144,7 +1241,7 @@ class PrivateChatServiceTest {
         PrivateFileTransfer.Reassembler reassembler = PrivateFileTransfer.Reassembler.begin(
                 tempDir, "k.bin", 3L, "0".repeat(64), 25L * 1024 * 1024);
         PrivateChatService service = newServiceUnchecked();
-        assertThatThrownBy(() -> service.acceptEncryptedChunk(frame, wrongKey, reassembler))
+        assertThatThrownBy(() -> service.acceptEncryptedChunkUnverified(frame, wrongKey, reassembler))
                 .isInstanceOf(GeneralSecurityException.class);
         reassembler.abort();
     }
@@ -1167,13 +1264,13 @@ class PrivateChatServiceTest {
 
         PrivateChatService sender = newService();
         SSLSocket socket = sender.connectToPeer("127.0.0.1", receiver.getPort());
-        sender.sendEncryptedText(socket, senderSession, "alice", "hello private", new byte[]{0x01});
+        sender.sendEncryptedTextUnverified(socket, senderSession, "alice", "hello private", new byte[]{0x01});
 
         await(receiverListener.initLatch);
         await(receiverListener.chunkLatch);
         PrivateFrame chunk = receiverListener.chunks.get(0);
         assertThat(chunk.getIv()).hasSize(12);
-        assertThat(receiver.decryptTextChunk(chunk, receiverSession))
+        assertThat(receiver.decryptTextChunkUnverified(chunk, receiverSession))
                 .isEqualTo("hello private");
     }
 
@@ -1201,7 +1298,7 @@ class PrivateChatServiceTest {
         SSLSocket socket = sender.connectToPeer("127.0.0.1", receiver.getPort());
         PrivateFrame init = PrivateFrame.init(PrivateFrame.TransferType.FILE, "alice",
                 "ack-me.txt", content.length, sha, new byte[]{0x01});
-        sender.sendEncryptedFile(socket, senderSession, init, source);
+        sender.sendEncryptedFileUnverified(socket, senderSession, init, source);
 
         await(receiverListener.initLatch);
         await(receiverListener.chunkLatch);
@@ -1210,17 +1307,29 @@ class PrivateChatServiceTest {
         PrivateFileTransfer.Reassembler reassembler = PrivateFileTransfer.Reassembler.begin(
                 tempDir.resolve("ack-out"), "ack-me.txt", content.length, sha,
                 25L * 1024 * 1024);
+        String transferId = reassembler.transferId();
         for (PrivateFrame f : receiverListener.chunks) {
-            receiver.acceptEncryptedChunk(f, receiverSession, reassembler);
+            receiver.acceptEncryptedChunkUnverified(f, receiverSession, reassembler);
         }
-        Path published = receiver.completeInboundFile(inbound, reassembler);
+        Path published = receiver.completeInboundFileUnverified(inbound, reassembler);
         assertThat(published).isNotNull();
         assertThat(java.nio.file.Files.readAllBytes(published)).isEqualTo(content);
 
         // Sender receives the SUCCESS ACK and completes its outbound transfer.
         await(senderListener.ackLatch);
         await(senderListener.completeLatch);
+        await(receiverListener.receivedFileLatch);
         assertThat(senderListener.completeCount.get()).isEqualTo(1);
+        assertThat(receiverListener.receivedFilePath.get()).isEqualTo(published);
+        assertThat(receiverListener.receivedFileInit.get().getFileName()).isEqualTo(init.getFileName());
+        assertThat(receiverListener.receivedFileInit.get().getSenderId()).isEqualTo(init.getSenderId());
+        assertThat(receiverListener.receivedFileInit.get().getFileSizeBytes()).isEqualTo(init.getFileSizeBytes());
+        assertThat(receiverListener.receivedFileInit.get().getSha256Hex()).isEqualTo(init.getSha256Hex());
+        assertThat(receiverListener.receivedTransferId.get()).isEqualTo(transferId);
+        assertThat(receiverListener.completeCountAtFileCallback.get()).isEqualTo(1);
+        assertThatThrownBy(() -> receiver.completeInboundFileUnverified(inbound, reassembler))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(receiverListener.receivedFileCount.get()).isEqualTo(1);
     }
 
     @Test
@@ -1248,7 +1357,10 @@ class PrivateChatServiceTest {
         // INIT declares a hash that does not match the actual content.
         PrivateFrame init = PrivateFrame.init(PrivateFrame.TransferType.FILE, "alice",
                 "bad-ack.bin", content.length, wrongSha, new byte[]{0x01});
-        sender.sendEncryptedFile(socket, senderSession, init, source);
+        sender.sendFrame(socket, init);
+        PrivateFileTransfer.forEachChunk(source, PrivateFileTransfer.CHUNK_SIZE_BYTES,
+                (chunk, sequence, length) ->
+                        sender.sendEncryptedChunk(socket, senderSession, sequence, chunk));
 
         await(receiverListener.initLatch);
         await(receiverListener.chunkLatch);
@@ -1258,12 +1370,212 @@ class PrivateChatServiceTest {
                 tempDir.resolve("bad-out"), "bad-ack.bin", content.length, wrongSha,
                 25L * 1024 * 1024);
         for (PrivateFrame f : receiverListener.chunks) {
-            receiver.acceptEncryptedChunk(f, receiverSession, reassembler);
+            receiver.acceptEncryptedChunkUnverified(f, receiverSession, reassembler);
         }
-        assertThat(receiver.completeInboundFile(inbound, reassembler)).isNull();
+        assertThat(receiver.completeInboundFileUnverified(inbound, reassembler)).isNull();
 
         await(senderListener.ackLatch);
         assertThat(senderListener.acks.get(0).getStatus())
                 .isEqualTo(PrivateFrame.AckStatus.FAILED_CHECKSUM);
+        assertThat(receiverListener.receivedFileLatch.getCount()).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("completeInboundFile supports empty files without DATA_CHUNK frames")
+    void completeInboundFile_emptyFile() throws Exception {
+        CryptoHelper crypto = new CryptoHelper();
+        SecretKey key = crypto.generateAesKey();
+        PrivateTransferSession session = new PrivateTransferSession(crypto, key);
+        Path source = tempDir.resolve("empty-private.bin");
+        java.nio.file.Files.createFile(source);
+        String emptySha = crypto.computeSha256(new byte[0]);
+
+        PrivateChatService receiver = newService();
+        RecordingListener receiverListener = new RecordingListener();
+        receiver.setListener(receiverListener);
+        PrivateChatService sender = newService();
+        RecordingListener senderListener = new RecordingListener();
+        sender.setListener(senderListener);
+        SSLSocket socket = sender.connectToPeer("127.0.0.1", receiver.getPort());
+
+        PrivateFrame init = PrivateFrame.init(PrivateFrame.TransferType.FILE, "alice",
+                "empty-private.bin", 0, emptySha, TEST_KEY_PLACEHOLDER);
+        sender.sendEncryptedFileUnverified(socket, session, init, source);
+        await(receiverListener.initLatch);
+        assertThat(receiverListener.chunkCount.get()).isZero();
+
+        SSLSocket inbound = receiverListener.lastSocket.get();
+        PrivateFileTransfer.Reassembler reassembler = PrivateFileTransfer.Reassembler.begin(
+                tempDir.resolve("empty-private-out"), "empty-private.bin", 0, emptySha,
+                25L * 1024 * 1024);
+        Path published = receiver.completeInboundFileUnverified(inbound, reassembler);
+        await(receiverListener.receivedFileLatch);
+        await(senderListener.ackLatch);
+
+        assertThat(java.nio.file.Files.size(published)).isZero();
+        assertThat(receiverListener.receivedFilePath.get()).isEqualTo(published);
+        assertThat(receiverListener.receivedTransferId.get()).isEqualTo(reassembler.transferId());
+        assertThat(senderListener.acks.get(0).getStatus()).isEqualTo(PrivateFrame.AckStatus.SUCCESS);
+    }
+
+    @Test
+    @DisplayName("completeInboundFile rejects reassembler metadata that differs from TRANSFER_INIT")
+    void completeInboundFile_rejectsMismatchedMetadata() throws Exception {
+        byte[] content = "metadata".getBytes(StandardCharsets.UTF_8);
+        String sha = new CryptoHelper().computeSha256(content);
+        PrivateChatService receiver = newService();
+        RecordingListener receiverListener = new RecordingListener();
+        receiver.setListener(receiverListener);
+        PrivateChatService sender = newService();
+        RecordingListener senderListener = new RecordingListener();
+        sender.setListener(senderListener);
+        SSLSocket socket = sender.connectToPeer("127.0.0.1", receiver.getPort());
+        PrivateFrame init = PrivateFrame.init(PrivateFrame.TransferType.FILE, "alice",
+                "declared.bin", content.length, sha, TEST_KEY_PLACEHOLDER);
+        sender.sendFrame(socket, init);
+
+        await(receiverListener.initLatch);
+        SSLSocket inbound = receiverListener.lastSocket.get();
+        PrivateFileTransfer.Reassembler reassembler = PrivateFileTransfer.Reassembler.begin(
+                tempDir.resolve("mismatch-out"), "other.bin", content.length, sha,
+                25L * 1024 * 1024);
+
+        assertThat(receiver.completeInboundFileUnverified(inbound, reassembler)).isNull();
+        await(senderListener.ackLatch);
+        assertThat(senderListener.acks.get(0).getStatus()).isEqualTo(PrivateFrame.AckStatus.FAILED_SECURITY);
+        assertThat(receiverListener.receivedFileLatch.getCount()).isEqualTo(1);
+        assertThat(java.nio.file.Files.exists(tempDir.resolve("mismatch-out").resolve("other.bin"))).isFalse();
+    }
+
+    @Test
+    @DisplayName("incomplete inbound file is aborted and never reaches the Saved Area callback")
+    void completeInboundFile_incompleteTransferDoesNotPersist() throws Exception {
+        byte[] content = "not yet received".getBytes(StandardCharsets.UTF_8);
+        String sha = new CryptoHelper().computeSha256(content);
+        PrivateChatService receiver = newService();
+        RecordingListener receiverListener = new RecordingListener();
+        receiver.setListener(receiverListener);
+        PrivateChatService sender = newService();
+        RecordingListener senderListener = new RecordingListener();
+        sender.setListener(senderListener);
+        SSLSocket socket = sender.connectToPeer("127.0.0.1", receiver.getPort());
+        PrivateFrame init = PrivateFrame.init(PrivateFrame.TransferType.FILE, "alice",
+                "incomplete.bin", content.length, sha, TEST_KEY_PLACEHOLDER);
+        sender.sendFrame(socket, init);
+
+        await(receiverListener.initLatch);
+        SSLSocket inbound = receiverListener.lastSocket.get();
+        Path outputDir = tempDir.resolve("incomplete-out");
+        PrivateFileTransfer.Reassembler reassembler = PrivateFileTransfer.Reassembler.begin(
+                outputDir, "incomplete.bin", content.length, sha, 25L * 1024 * 1024);
+
+        assertThat(receiver.completeInboundFileUnverified(inbound, reassembler)).isNull();
+        await(senderListener.ackLatch);
+
+        assertThat(senderListener.acks.get(0).getStatus()).isEqualTo(PrivateFrame.AckStatus.FAILED_SECURITY);
+        assertThat(receiverListener.receivedFileLatch.getCount()).isEqualTo(1);
+        try (java.util.stream.Stream<Path> files = java.nio.file.Files.list(outputDir)) {
+            assertThat(files).isEmpty();
+        }
+    }
+
+    @Test
+    @DisplayName("duplicate destination failure preserves the existing file and skips Saved Area handoff")
+    void completeInboundFile_duplicateDestinationDoesNotPersist() throws Exception {
+        CryptoHelper crypto = new CryptoHelper();
+        SecretKey key = crypto.generateAesKey();
+        PrivateTransferSession senderSession = new PrivateTransferSession(crypto, key);
+        PrivateTransferSession receiverSession = new PrivateTransferSession(crypto, key);
+        byte[] content = "new content".getBytes(StandardCharsets.UTF_8);
+        String sha = crypto.computeSha256(content);
+        Path source = tempDir.resolve("duplicate.bin");
+        java.nio.file.Files.write(source, content);
+
+        PrivateChatService receiver = newService();
+        RecordingListener receiverListener = new RecordingListener();
+        receiver.setListener(receiverListener);
+        PrivateChatService sender = newService();
+        RecordingListener senderListener = new RecordingListener();
+        sender.setListener(senderListener);
+        SSLSocket socket = sender.connectToPeer("127.0.0.1", receiver.getPort());
+        PrivateFrame init = PrivateFrame.init(PrivateFrame.TransferType.FILE, "alice",
+                "duplicate.bin", content.length, sha, TEST_KEY_PLACEHOLDER);
+        sender.sendEncryptedFileUnverified(socket, senderSession, init, source);
+
+        await(receiverListener.initLatch);
+        await(receiverListener.chunkLatch);
+        Path outputDir = tempDir.resolve("duplicate-out");
+        java.nio.file.Files.createDirectories(outputDir);
+        Path existing = outputDir.resolve("duplicate.bin");
+        java.nio.file.Files.writeString(existing, "preexisting");
+        PrivateFileTransfer.Reassembler reassembler = PrivateFileTransfer.Reassembler.begin(
+                outputDir, "duplicate.bin", content.length, sha, 25L * 1024 * 1024);
+        for (PrivateFrame chunk : receiverListener.chunks) {
+            receiver.acceptEncryptedChunkUnverified(chunk, receiverSession, reassembler);
+        }
+
+        assertThatThrownBy(() -> receiver.completeInboundFileUnverified(
+                receiverListener.lastSocket.get(), reassembler))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("Refusing to overwrite");
+        await(senderListener.ackLatch);
+
+        assertThat(java.nio.file.Files.readString(existing)).isEqualTo("preexisting");
+        assertThat(senderListener.acks.get(0).getStatus()).isEqualTo(PrivateFrame.AckStatus.FAILED_SECURITY);
+        assertThat(receiverListener.receivedFileLatch.getCount()).isEqualTo(1);
+        try (java.util.stream.Stream<Path> files = java.nio.file.Files.list(outputDir)) {
+            assertThat(files.count()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    @DisplayName("outbound file metadata is measured and rejected before TRANSFER_INIT")
+    void outboundFileMetadataMismatchIsRejectedBeforeSending() throws Exception {
+        CryptoHelper crypto = new CryptoHelper();
+        PrivateTransferSession session =
+                new PrivateTransferSession(crypto, crypto.generateAesKey());
+        Path source = tempDir.resolve("measured.bin");
+        java.nio.file.Files.write(source, "measured".getBytes(StandardCharsets.UTF_8));
+
+        PrivateChatService receiver = newService();
+        RecordingListener receiverListener = new RecordingListener();
+        receiver.setListener(receiverListener);
+        PrivateChatService sender = newService();
+        SSLSocket socket = sender.connectToPeer("127.0.0.1", receiver.getPort());
+        PrivateFrame mismatchedInit = PrivateFrame.init(PrivateFrame.TransferType.FILE,
+                "alice", "measured.bin", 99, crypto.computeSha256(
+                        java.nio.file.Files.readAllBytes(source)), TEST_KEY_PLACEHOLDER);
+
+        assertThatThrownBy(() ->
+                sender.sendEncryptedFileUnverified(socket, session, mismatchedInit, source))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("does not match");
+        assertThat(sender.hasPendingOutboundTransfer(socket)).isFalse();
+        assertThat(receiverListener.initLatch.getCount()).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("low-level payload APIs remain closed without the verified application flow")
+    void publicPayloadOperations_failClosed() throws Exception {
+        PrivateChatService service = newServiceUnchecked();
+
+        assertThatThrownBy(() -> service.sendEncryptedText(null, null, null, null, null))
+                .isInstanceOf(SecurityException.class)
+                .hasMessageContaining("peer identity verification");
+        assertThatThrownBy(() -> service.sendEncryptedFile(null, null, null, null))
+                .isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> service.decryptChunk(null, null))
+                .isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> service.acceptEncryptedChunk(null, null, null))
+                .isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> service.completeInboundFile(null, null))
+                .isInstanceOf(SecurityException.class);
+
+        assertThat(java.lang.reflect.Modifier.isPublic(
+                PrivateChatService.class.getDeclaredMethod(
+                        "sendFrame", SSLSocket.class, PrivateFrame.class).getModifiers())).isFalse();
+        assertThat(java.lang.reflect.Modifier.isPublic(
+                PrivateChatService.class.getDeclaredMethod(
+                        "connectToPeer", String.class, int.class).getModifiers())).isFalse();
     }
 }

@@ -37,7 +37,7 @@ Owns the **core TCP 5000 non-blocking server/client engine**, **length-prefixed 
 - **Provides to Member 5 (`HTTP 8080`):** `0x09` (`TOKEN_REQUEST`) forwarding hook on the NIO channel.
 
 ## 5. Testing & Verification Checklist
-- [ ] Connect 3+ clients to one host on TCP 5000 and verify only 1 `Selector` thread is active.
-- [ ] Send rapid/large back-to-back messages to verify length-prefixed framing handles coalesced and split TCP reads.
-- [ ] Verify rejected/removed/former users can send a new `JOIN_REQUEST` at any time.
-- [ ] Verify 21st member join attempt is blocked by the 20-member room cap.
+- [x] Connect 3+ clients to one host on TCP 5000 and verify only 1 `Selector` thread is active.
+- [x] Send rapid/large back-to-back messages to verify length-prefixed framing handles coalesced and split TCP reads.
+- [x] Verify rejected/removed/former users can send a new `JOIN_REQUEST` at any time.
+- [x] Verify 21st member join attempt is blocked by the 20-member room cap.

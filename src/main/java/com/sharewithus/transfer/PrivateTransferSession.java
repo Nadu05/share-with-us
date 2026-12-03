@@ -14,11 +14,11 @@ import java.util.Objects;
  * session key. Every encrypted payload gets a fresh 12-byte IV from
  * {@link CryptoHelper#generateIv()} — IVs are never reused for a given key.
  *
- * <p><b>Blocked integration:</b> how the session key is established with the
- * peer (the {@code encryptedSessionKey} frame field) is an unresolved
- * team-leader decision. This class deliberately accepts an already-shared
- * {@link SecretKey}; it does not invent a key-exchange mechanism and must not
- * be fed raw key bytes over the wire.</p>
+ * <p>No separate session-key exchange is defined. The application transports
+ * its random key inside the mutually TLS-protected connection using the
+ * existing {@code encryptedSessionKey} frame field; that field is not
+ * independently encrypted. Certificate pin approval happens before the key
+ * is accepted, but this is not a central identity authority.</p>
  */
 public class PrivateTransferSession {
 

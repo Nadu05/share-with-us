@@ -32,11 +32,11 @@ import java.util.concurrent.TimeUnit;
  * - Integration with {@link PrivateFrameCodec} for protocol framing.
  * - Clean start and graceful shutdown.
  *
- * <p><b>Unresolved integration requirement:</b> peer certificate authentication for
- * self-signed certificates is not yet defined by the project. This class performs the
- * TLS 1.3 handshake but does not by itself authenticate a peer's identity; the trust
- * policy must be decided by the team leader and supplied via the {@link SSLContext}
- * used to construct this peer.</p>
+ * <p>Mutual TLS requests a client certificate on accepted connections. The
+ * application's provisional trust manager permits only valid self-signed
+ * certificates to complete the handshake; {@link PrivateChatService} must
+ * compare the certificate fingerprint to the intended user ID's local pin
+ * before any payload is sent or processed.</p>
  */
 public class PrivateTlsPeer {
 
@@ -53,8 +53,17 @@ public class PrivateTlsPeer {
     private static final int HANDSHAKE_TIMEOUT_MS = 10_000;
 
     @FunctionalInterface
-    public interface FrameHandler {
+    interface FrameHandler {
         void handleFrame(PrivateFrame frame, SSLSocket socket) throws IOException;
+    }
+
+    /**
+     * Lifecycle callbacks for accepted TLS sockets. A completed TLS handshake
+     * does not establish a verified peer identity.
+     */
+    interface ConnectionListener {
+        default void onConnectionOpened(SSLSocket socket) { }
+        default void onConnectionClosed(SSLSocket socket) { }
     }
 
     private final int port;
@@ -68,6 +77,7 @@ public class PrivateTlsPeer {
     private final Set<SSLSocket> activeSockets = ConcurrentHashMap.newKeySet();
     private volatile boolean running = false;
     private volatile FrameHandler frameHandler;
+    private volatile ConnectionListener connectionListener;
 
     public PrivateTlsPeer(AppProperties appProperties, PrivateFrameCodec codec, SSLContext sslContext) {
         this(
@@ -110,14 +120,18 @@ public class PrivateTlsPeer {
     /**
      * Registers a callback handler for incoming frames received on this peer's listener.
      */
-    public void setFrameHandler(FrameHandler frameHandler) {
+    void setFrameHandler(FrameHandler frameHandler) {
         this.frameHandler = frameHandler;
+    }
+
+    void setConnectionListener(ConnectionListener connectionListener) {
+        this.connectionListener = connectionListener;
     }
 
     /**
      * Starts the SSLServerSocket listener on a background thread.
      */
-    public synchronized void start() throws IOException {
+    synchronized void start() throws IOException {
         if (running) {
             return;
         }
@@ -126,6 +140,7 @@ public class PrivateTlsPeer {
         serverSocket = (SSLServerSocket) ssf.createServerSocket(port);
         try {
             serverSocket.setEnabledProtocols(ENABLED_PROTOCOLS);
+            serverSocket.setNeedClientAuth(true);
             running = true;
 
             int boundPort = serverSocket.getLocalPort();
@@ -171,7 +186,7 @@ public class PrivateTlsPeer {
                     break;
                 }
                 // Bound the handshake so stalled peers cannot hold worker threads forever.
-                clientSocket.setSoTimeout(HANDSHAKE_TIMEOUT_MS);
+                clientSocket.setSoTimeout(handshakeTimeoutMs());
                 clientSocket.setEnabledProtocols(ENABLED_PROTOCOLS);
                 activeSockets.add(clientSocket);
                 try {
@@ -193,12 +208,31 @@ public class PrivateTlsPeer {
         }
     }
 
+    private int handshakeTimeoutMs() {
+        return appProperties != null
+                ? (int) Math.max(1L, appProperties.getSecurity().getHandshakeTimeoutMs())
+                : HANDSHAKE_TIMEOUT_MS;
+    }
+
+    private int connectTimeoutMs() {
+        return appProperties != null
+                ? (int) Math.max(1L, appProperties.getSecurity().getConnectTimeoutMs())
+                : HANDSHAKE_TIMEOUT_MS;
+    }
+
     private void handleIncomingConnection(SSLSocket socket) {
+        ConnectionListener activeConnectionListener = null;
+        boolean connectionOpened = false;
         try {
             socket.startHandshake();
             // Handshake succeeded: lift the handshake timeout so frame transfers
             // are not bounded by it.
             socket.setSoTimeout(0);
+            activeConnectionListener = connectionListener;
+            if (activeConnectionListener != null) {
+                connectionOpened = true;
+                activeConnectionListener.onConnectionOpened(socket);
+            }
             InputStream in = socket.getInputStream();
             while (running && !socket.isClosed()) {
                 PrivateFrame frame = codec.decode(in);
@@ -218,7 +252,15 @@ public class PrivateTlsPeer {
             log.warn("Unexpected error while handling incoming TLS connection", e);
         } finally {
             activeSockets.remove(socket);
-            closeQuietly(socket);
+            try {
+                if (connectionOpened) {
+                    activeConnectionListener.onConnectionClosed(socket);
+                }
+            } catch (RuntimeException e) {
+                log.warn("Inbound TLS connection-close callback failed", e);
+            } finally {
+                closeQuietly(socket);
+            }
         }
     }
 
@@ -275,26 +317,26 @@ public class PrivateTlsPeer {
     /**
      * Establishes an outbound direct P2P TLS 1.3 connection to a remote peer.
      *
-     * <p>The TLS handshake only encrypts the channel; it does not by itself
-     * authenticate the remote peer's identity. Peer certificate trust for
-     * self-signed certificates is an unresolved integration requirement (see class
-     * documentation), so the {@link SSLContext} supplied at construction determines
-     * whether the remote certificate is accepted.</p>
+     * <p>The TLS handshake is mutual. The application still has to pin the peer
+     * certificate to its selected user ID before it sends private payload data.</p>
      *
      * @param host recipient LAN IP
      * @param port recipient TLS port
      * @return a handshaked {@link SSLSocket}
      * @throws IOException if connection or TLS handshake fails
      */
-    public SSLSocket connect(String host, int port) throws IOException {
+    SSLSocket connect(String host, int port) throws IOException {
         SSLSocket socket = null;
 
         try {
             SSLSocketFactory sf = sslContext.getSocketFactory();
-            socket = (SSLSocket) sf.createSocket(host, port);
+            socket = (SSLSocket) sf.createSocket();
             socket.setEnabledProtocols(ENABLED_PROTOCOLS);
+            // Finite, configurable TCP connect timeout instead of relying on
+            // the OS-level blocking connect.
+            socket.connect(new java.net.InetSocketAddress(host, port), connectTimeoutMs());
             // Bound the handshake; lifted on success so frame I/O is unbounded.
-            socket.setSoTimeout(HANDSHAKE_TIMEOUT_MS);
+            socket.setSoTimeout(handshakeTimeoutMs());
             socket.startHandshake();
             socket.setSoTimeout(0);
 
@@ -313,7 +355,7 @@ public class PrivateTlsPeer {
     /**
      * Encodes and transmits a PrivateFrame over an open SSLSocket.
      */
-    public void sendFrame(SSLSocket socket, PrivateFrame frame) throws IOException {
+    void sendFrame(SSLSocket socket, PrivateFrame frame) throws IOException {
         codec.encode(frame, socket.getOutputStream());
         socket.getOutputStream().flush();
     }
@@ -321,7 +363,7 @@ public class PrivateTlsPeer {
     /**
      * Reads a PrivateFrame from an open SSLSocket.
      */
-    public PrivateFrame receiveFrame(SSLSocket socket) throws IOException {
+    PrivateFrame receiveFrame(SSLSocket socket) throws IOException {
         return codec.decode(socket.getInputStream());
     }
 
