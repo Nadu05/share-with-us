@@ -3,8 +3,10 @@ package com.sharewithus.ui;
 import com.sharewithus.common.SessionProvider;
 import com.sharewithus.common.ShellHost;
 import com.sharewithus.common.ShellSection;
+import com.sharewithus.transfer.PrivateChatInitiationContext;
 import com.sharewithus.common.UserSession;
 import com.sharewithus.discovery.PresenceService;
+import com.sharewithus.discovery.DiscoveryService;
 import com.sharewithus.discovery.model.PeerStatus;
 import javafx.application.Platform;
 import javafx.fxml.FXML;
@@ -36,6 +38,7 @@ import java.util.ResourceBundle;
 public class DirectChatsMemberSelectionController implements Initializable {
 
     private final ObjectProvider<PresenceService> presenceProvider;
+    private final ObjectProvider<DiscoveryService> discoveryProvider;
     private final ObjectProvider<SessionProvider> sessionProvider;
     private final ObjectProvider<PrivateChatRecipientSelection> recipientSelectionProvider;
     private final ObjectProvider<ShellHost> shellHostProvider;
@@ -72,10 +75,12 @@ public class DirectChatsMemberSelectionController implements Initializable {
 
     public DirectChatsMemberSelectionController(
             ObjectProvider<PresenceService> presenceProvider,
+            ObjectProvider<DiscoveryService> discoveryProvider,
             ObjectProvider<SessionProvider> sessionProvider,
             ObjectProvider<PrivateChatRecipientSelection> recipientSelectionProvider,
             ObjectProvider<ShellHost> shellHostProvider) {
         this.presenceProvider = presenceProvider;
+        this.discoveryProvider = discoveryProvider;
         this.sessionProvider = sessionProvider;
         this.recipientSelectionProvider = recipientSelectionProvider;
         this.shellHostProvider = shellHostProvider;
@@ -164,8 +169,17 @@ public class DirectChatsMemberSelectionController implements Initializable {
             emptyStateTitleLabel.setText("Presence is unavailable");
             emptyStateSubtitleLabel.setText("Online users cannot be listed until LAN presence is available.");
         } else if (onlinePeers.isEmpty()) {
-            emptyStateTitleLabel.setText("No users are online right now");
-            emptyStateSubtitleLabel.setText("This list contains currently online users discovered on your LAN. Offline users are not available in the presence data.");
+            DiscoveryService discovery = discoveryProvider.getIfAvailable();
+            if (discovery != null && !discovery.isRunning()) {
+                emptyStateTitleLabel.setText("LAN discovery is not running");
+                emptyStateSubtitleLabel.setText(
+                        "No peer beacons can be received. Check the application log for a UDP port bind error, then sign in again.");
+            } else {
+                emptyStateTitleLabel.setText("No users are online right now");
+                emptyStateSubtitleLabel.setText(discovery == null
+                        ? "This list contains currently online users discovered on your LAN."
+                        : "No peer beacons have arrived. Both PCs must use the same UDP discovery port (default 5002) and be on a LAN that allows device-to-device broadcast.");
+            }
         } else {
             emptyStateTitleLabel.setText("No online users match your search");
             emptyStateSubtitleLabel.setText("Try another username or clear the search field.");
@@ -219,7 +233,8 @@ public class DirectChatsMemberSelectionController implements Initializable {
             emptyStateSubtitleLabel.setText("The application could not open the selected conversation.");
             return;
         }
-        selection.set(peer.userId(), displayName(peer), ShellSection.DIRECT_CHATS);
+        selection.set(peer.userId(), displayName(peer), ShellSection.DIRECT_CHATS,
+                PrivateChatInitiationContext.ROOMLESS_DIRECT_CHAT);
         shellHost.navigateTo(ShellSection.DIRECT_CHATS);
     }
 

@@ -27,10 +27,11 @@ class PrivateChatNetworkLifecycleListenerTest {
     void authenticatedStartsTheListenerOnce() throws Exception {
         ObjectProvider<PrivateChatService> provider = mockProvider();
         PrivateChatService service = mock(PrivateChatService.class);
+        PrivateChatEventCoordinator coordinator = mock(PrivateChatEventCoordinator.class);
         when(provider.getObject()).thenReturn(service);
         when(service.isRunning()).thenReturn(false);
         PrivateChatNetworkLifecycleListener lifecycle =
-                new PrivateChatNetworkLifecycleListener(provider);
+                new PrivateChatNetworkLifecycleListener(provider, coordinator);
 
         lifecycle.onAuthenticated(authenticatedSession(), null);
 
@@ -41,10 +42,11 @@ class PrivateChatNetworkLifecycleListenerTest {
     void authenticatedDoesNotStartAnAlreadyRunningListener() throws Exception {
         ObjectProvider<PrivateChatService> provider = mockProvider();
         PrivateChatService service = mock(PrivateChatService.class);
+        PrivateChatEventCoordinator coordinator = mock(PrivateChatEventCoordinator.class);
         when(provider.getObject()).thenReturn(service);
         when(service.isRunning()).thenReturn(true);
         PrivateChatNetworkLifecycleListener lifecycle =
-                new PrivateChatNetworkLifecycleListener(provider);
+                new PrivateChatNetworkLifecycleListener(provider, coordinator);
 
         lifecycle.onAuthenticated(authenticatedSession(), null);
 
@@ -54,8 +56,9 @@ class PrivateChatNetworkLifecycleListenerTest {
     @Test
     void missingAuthenticatedIdentityDoesNotInitializeTheService() {
         ObjectProvider<PrivateChatService> provider = mockProvider();
+        PrivateChatEventCoordinator coordinator = mock(PrivateChatEventCoordinator.class);
         PrivateChatNetworkLifecycleListener lifecycle =
-                new PrivateChatNetworkLifecycleListener(provider);
+                new PrivateChatNetworkLifecycleListener(provider, coordinator);
 
         assertThatThrownBy(() -> lifecycle.onAuthenticated(null, null))
                 .isInstanceOf(IllegalArgumentException.class)
@@ -67,10 +70,11 @@ class PrivateChatNetworkLifecycleListenerTest {
     void signOutStopsTheLifecycleOwnedListenerWithoutLookingUpAnotherBean() throws Exception {
         ObjectProvider<PrivateChatService> provider = mockProvider();
         PrivateChatService service = mock(PrivateChatService.class);
+        PrivateChatEventCoordinator coordinator = mock(PrivateChatEventCoordinator.class);
         when(provider.getObject()).thenReturn(service);
         when(service.isRunning()).thenReturn(false);
         PrivateChatNetworkLifecycleListener lifecycle =
-                new PrivateChatNetworkLifecycleListener(provider);
+                new PrivateChatNetworkLifecycleListener(provider, coordinator);
 
         lifecycle.onAuthenticated(authenticatedSession(), null);
         lifecycle.onSignOut();
@@ -84,12 +88,13 @@ class PrivateChatNetworkLifecycleListenerTest {
     void listenerStartupFailureIsSurfaced() throws Exception {
         ObjectProvider<PrivateChatService> provider = mockProvider();
         PrivateChatService service = mock(PrivateChatService.class);
+        PrivateChatEventCoordinator coordinator = mock(PrivateChatEventCoordinator.class);
         when(provider.getObject()).thenReturn(service);
         when(service.isRunning()).thenReturn(false);
         org.mockito.Mockito.doThrow(new IOException("port unavailable"))
                 .when(service).startForAuthenticatedUser("user-1");
         PrivateChatNetworkLifecycleListener lifecycle =
-                new PrivateChatNetworkLifecycleListener(provider);
+                new PrivateChatNetworkLifecycleListener(provider, coordinator);
 
         assertThatThrownBy(() -> lifecycle.onAuthenticated(authenticatedSession(), null))
                 .isInstanceOf(IllegalStateException.class)

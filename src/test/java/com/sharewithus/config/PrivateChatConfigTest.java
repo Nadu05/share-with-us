@@ -34,6 +34,10 @@ class PrivateChatConfigTest {
     }
 
     private AnnotationConfigApplicationContext contextFor(AppProperties props) {
+        return contextFor(props, false);
+    }
+
+    private AnnotationConfigApplicationContext contextFor(AppProperties props, boolean includePresence) {
         AnnotationConfigApplicationContext ctx = new AnnotationConfigApplicationContext();
         ctx.register(PrivateChatConfig.class);
         ctx.getBeanFactory().registerSingleton("appProperties", props);
@@ -44,6 +48,10 @@ class PrivateChatConfigTest {
         ctx.getBeanFactory().registerSingleton("peerLookupGateway",
                 (PeerLookupGateway) userId -> java.util.concurrent.CompletableFuture.failedFuture(
                         new IllegalStateException("No peer configured in this test")));
+        if (includePresence) {
+            ctx.getBeanFactory().registerSingleton(
+                    "presenceService", new com.sharewithus.discovery.PresenceService(props));
+        }
         ctx.refresh();
         return ctx;
     }
@@ -69,7 +77,7 @@ class PrivateChatConfigTest {
         AppProperties props = tempProperties();
         Path keystore = Path.of(props.getSecurity().getKeystorePath());
 
-        try (AnnotationConfigApplicationContext ctx = contextFor(props)) {
+        try (AnnotationConfigApplicationContext ctx = contextFor(props, true)) {
             assertThat(Files.exists(keystore)).isFalse();
 
             PrivateChatService service = ctx.getBean(PrivateChatService.class);

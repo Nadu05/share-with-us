@@ -9,7 +9,10 @@ flowchart LR
     Auth["1. AuthView\n(Login / Register)\nMember 5"] -->|"Authenticated"| Main["MainWindow Shell\n(Member 5)"]
     Main --> Discovery["2. DiscoveryView\n(UDP 5002 Rooms)\nMember 1"]
     Discovery -->|"Create / Join Accepted"| Group["3. GroupChatView\n(TCP 5000 Chat + Files)\nMembers 2 & 3"]
-    Group -->|"Click Member -> DM"| Private["4. PrivateChatView\n(TCP 5001 P2P TLS)\nMember 4"]
+    Main --> Direct["Direct Chats member picker\n(online LAN peers)"]
+    Direct -->|"Select peer; no room required"| Private["4. PrivateChatView\n(TCP 5001 P2P TLS)\nMember 4"]
+    Discovery -->|"Start Direct Chat"| Private
+    Group -->|"Member-list DM (PEER_LOOKUP)"| Private
     Main --> Saved["5. SavedAreaView\n(Local Snapshots + HTTP 8080)\nMember 5"]
     Group -->|"Host Transfer"| Transfer["TransferOwnershipDialog\n(Member 3)"]
 ```
@@ -40,6 +43,8 @@ flowchart LR
 - **Header:** Recipient name, `Direct P2P • TLS 1.3 + AES-256-GCM` green badge, and peer `IP:5001`.
 - **Center Feed:** Encrypted 1-to-1 messages and private file cards (`SHA-256 Verified`).
 - **Bottom Composer:** `Send Encrypted File (<= 25 MB)` + text input + `Send P2P`.
+- Room-member DMs resolve via TCP 5000 `PEER_LOOKUP`; room-less Direct Chats/Discovery DMs resolve the online peer's endpoint from UDP 5002 presence. Neither route proves identity; first contact requires fingerprint approval over TLS.
+- Private text history is stored locally for the sender and recipient. Trust approval and inbound text persistence remain active for the authenticated session even when this view is closed.
 
 ### Screen 5: Saved Area & HTTP 8080 Gateway (`SavedAreaView.fxml` – Member 5)
 - **Left / Top:** List of locally saved messages and file snapshots (independent of host's 7-day cleanup, no hard cap) with **Open** / **Remove** actions.

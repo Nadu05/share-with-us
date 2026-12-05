@@ -63,13 +63,9 @@
                                    style="-fx-text-fill: #94A3B8; -fx-font-size: 11px;"/>
                         </HBox>
                     </VBox>
-                    <Label fx:id="peerEndpointLabel"
-                           text="Endpoint: unavailable"
-                           styleClass="private-chat-endpoint"
-                           visible="false" managed="false"/>
                     <Region HBox.hgrow="ALWAYS"/>
                     <Label fx:id="securityBadgeLabel"
-                           text="Security Pending • Identity Unverified"
+                           text="Identity Not Verified"
                            styleClass="private-chat-status-pending"/>
                 </HBox>
             </VBox>
@@ -196,9 +192,6 @@
                           HBox.hgrow="ALWAYS"
                           styleClass="private-chat-input"
                           style="-fx-control-inner-background: #0F172A; -fx-background-color: #0F172A; -fx-text-fill: #F8FAFC; -fx-prompt-text-fill: #94A3B8;"/>
-                <Label fx:id="composerPresenceBadge"
-                       text="PRESENCE UNAVAILABLE"
-                       styleClass="private-chat-presence-unavailable"/>
                 <Button fx:id="verifyPeerButton"
                         text="Verify Peer"
                         onAction="#handleVerifyPeer"
