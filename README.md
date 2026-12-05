@@ -10,7 +10,7 @@ The networking layer is **hand-built in Java** (no framework manages sockets). S
 | --- | --- | --- |
 | **UDP 5002** | `DatagramSocket` | **Discovery & Online Status** — broadcasts room/peer beacons every 2000 ms; marks peers offline after 8000 ms of silence |
 | **TCP 5000** | Java NIO (`Selector`) | **Control, Group Chat & Fast File Transfer** — single non-blocking Selector thread + worker pool for DB/disk, length-prefixed framed messages |
-| **TCP 5001** | JSSE mutual TLS + AES/GCM | **Private Chat** — direct text and file transfer with user-approved certificate pins, SHA-256 file verification, and local history |
+| **TCP 5001** | JSSE mutual TLS + AES/GCM | **Private Chat** — direct text and file transfer with user-approved certificate pins, SHA-256 file verification, and per-device private-text history |
 | **HTTP 8080** | Raw Java HTTP Server | **Download Links & Future Browser Gateway** — token-based file download links (`GET /download?token=...`) accessible from any browser on the LAN |
 
 ## Documentation Index
@@ -21,6 +21,8 @@ The networking layer is **hand-built in Java** (no framework manages sockets). S
 - **[Member 4 Private Chat](docs/members/MEMBER_4_PRIVATE_TLS.md)** — Normal private-chat workflow, peer certificate approval, limitations, and two-instance localhost commands.
 - **[UI Design Guidelines](docs/ui/UI_DESIGN_GUIDELINES.md)** — JavaFX 21 design tokens, layout grid, component specs, validation states, and FXML ownership.
 - **[Screen Flow & Wireframes](docs/ui/SCREEN_FLOW_AND_WIREFRAMES.md)** — Navigation flow diagram and wireframe specifications for all 5 screens.
+
+Private Chats can be started from a room member list or from room-less Direct Chats. Room member DMs resolve endpoints with TCP 5000 `PEER_LOOKUP`; room-less DMs use the peer's UDP 5002 presence beacon. Presence supplies endpoint data only: TLS fingerprint approval provides the identity check. Private text history stays on the sender and recipient devices.
 
 ## Team Workload Matrix (5 Members)
 

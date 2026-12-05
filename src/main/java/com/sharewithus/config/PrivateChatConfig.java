@@ -2,11 +2,13 @@ package com.sharewithus.config;
 
 import com.sharewithus.crypto.TlsKeyStoreManager;
 import com.sharewithus.crypto.ProvisionalSelfSignedTrustManager;
+import com.sharewithus.discovery.PresenceService;
 import com.sharewithus.transfer.PrivateChatService;
 import com.sharewithus.transfer.PrivateFrameCodec;
 import com.sharewithus.transfer.PrivateTlsPeer;
 import com.sharewithus.transfer.PeerTrustStore;
 import com.sharewithus.transfer.PeerLookupGateway;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Lazy;
@@ -29,8 +31,8 @@ import javax.net.ssl.TrustManager;
  * application shutdown closes the TLS listener, active sockets, and reader
  * threads.
  *
- * Member 2's {@code RoomService} supplies the {@code PeerLookupGateway}
- * implementation used to resolve each recipient before a direct transfer.
+ * The room-member entry point uses Member 2's {@code PeerLookupGateway};
+ * room-less Direct Chats use LAN {@link PresenceService} when available.
  */
 @Configuration
 public class PrivateChatConfig {
@@ -64,8 +66,10 @@ public class PrivateChatConfig {
     public PrivateChatService privateChatService(PrivateTlsPeer privateTlsPeer,
                                                  AppProperties appProperties,
                                                  PeerTrustStore peerTrustStore,
-                                                 PeerLookupGateway peerLookupGateway) {
+                                                 PeerLookupGateway peerLookupGateway,
+                                                 ObjectProvider<PresenceService> presenceService) {
         return new PrivateChatService(
-                privateTlsPeer, appProperties, peerTrustStore, peerLookupGateway);
+                privateTlsPeer, appProperties, peerTrustStore, peerLookupGateway,
+                presenceService.getIfAvailable());
     }
 }

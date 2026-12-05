@@ -7,6 +7,7 @@ import com.sharewithus.control.NioControlClient;
 import com.sharewithus.control.NioControlServer;
 import com.sharewithus.crypto.CryptoHelper;
 import com.sharewithus.crypto.TlsKeyStoreManager;
+import com.sharewithus.discovery.PresenceService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -353,6 +354,56 @@ class PrivateChatServiceE2ETest {
     }
 
     @Test
+    void trustApprovalTimeoutRejectsConnectionAndCancelsPendingApproval() throws Exception {
+        bob.stop();
+        bob = createService("bob-timeout", 0, bobTrust, userId -> {
+            bobLookupCalls.incrementAndGet();
+            return CompletableFuture.completedFuture(
+                    new PeerEndpoint("127.0.0.1", alice.getPort()));
+        }, 150);
+        bob.startForAuthenticatedUser("bob-id");
+        CompletableFuture<Boolean> pendingApproval = new CompletableFuture<>();
+        CountDownLatch approvalRequested = new CountDownLatch(1);
+        bob.setStatusListener(new PrivateChatService.StatusListener() {
+            @Override
+            public CompletableFuture<Boolean> requestPeerTrust(
+                    String claimedUserId, String fingerprint, String previousFingerprint) {
+                approvalRequested.countDown();
+                return pendingApproval;
+            }
+        });
+
+        PrivateChatService.TransferResult result = alice.sendPrivateText(
+                "127.0.0.1", bob.getPort(), "alice-id", "bob-id", "must not arrive")
+                .get(10, TimeUnit.SECONDS);
+
+        assertThat(approvalRequested.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(result.status()).isEqualTo(PrivateFrame.AckStatus.FAILED_SECURITY);
+        assertThat(pendingApproval).isCancelled();
+        assertThat(bobTrust.findFingerprint("alice-id")).isEmpty();
+    }
+
+    @Test
+    void cancellingIdentityVerificationCancelsPendingTrustApproval() throws Exception {
+        CompletableFuture<Boolean> pendingApproval = new CompletableFuture<>();
+        CountDownLatch approvalRequested = new CountDownLatch(1);
+        alice.setStatusListener(new PrivateChatService.StatusListener() {
+            @Override
+            public CompletableFuture<Boolean> requestPeerTrust(
+                    String claimedUserId, String fingerprint, String previousFingerprint) {
+                approvalRequested.countDown();
+                return pendingApproval;
+            }
+        });
+
+        CompletableFuture<Void> verification = alice.verifyPeerIdentity("bob-id");
+
+        assertThat(approvalRequested.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(verification.cancel(false)).isTrue();
+        waitUntil(pendingApproval::isCancelled);
+    }
+
+    @Test
     void refusesToSendWhenCallerSenderIdDoesNotMatchAuthenticatedSession() {
         assertThatThrownBy(() -> alice.sendPrivateText(
                 "127.0.0.1", bob.getPort(), "forged-id", "bob-id", "must not send")
@@ -427,6 +478,13 @@ class PrivateChatServiceE2ETest {
 
     private PrivateChatService createService(
             String name, int port, PeerTrustStore trustStore, PeerLookupGateway lookupGateway) throws Exception {
+        return createService(name, port, trustStore, lookupGateway,
+                TimeUnit.SECONDS.toMillis(120));
+    }
+
+    private PrivateChatService createService(
+            String name, int port, PeerTrustStore trustStore,
+            PeerLookupGateway lookupGateway, long trustApprovalTimeoutMillis) throws Exception {
         AppProperties properties = new AppProperties();
         properties.getPorts().setTls(port);
         properties.getSecurity().setTransferTimeoutMs(2_000);
@@ -439,7 +497,154 @@ class PrivateChatServiceE2ETest {
         PrivateFrameCodec codec = new PrivateFrameCodec(properties);
         PrivateTlsPeer peer = new PrivateTlsPeer(properties, codec,
                 keyStore.createSslContext(trustManagers));
-        return new PrivateChatService(peer, properties, trustStore, lookupGateway);
+        return new PrivateChatService(
+                peer, properties, trustStore, lookupGateway, null, trustApprovalTimeoutMillis);
+    }
+
+    @Test
+    void roomlessDirectChatUsesPresenceAndDeliversTextWithoutPeerLookup() throws Exception {
+        // Presence advertises bob's real endpoint; the gateway must NOT be called.
+        PresenceService presence = new PresenceService(new AppProperties());
+        presence.recordBeacon(new com.sharewithus.discovery.model.BeaconPayload(
+                com.sharewithus.discovery.model.BeaconPayload.TYPE_BEACON,
+                "bob-id", "Bob", 5000, bob.getPort(), 8080, List.of(), System.currentTimeMillis()),
+                "127.0.0.1");
+        PrivateChatService roomlessAlice = createServiceWithPresence(
+                "alice-roomless", 0, PeerTrustStore.inMemory(), userId -> {
+                    lookupCalls.incrementAndGet();
+                    return CompletableFuture.failedFuture(
+                            new IllegalStateException("PEER_LOOKUP must not be used"));
+                }, presence);
+        roomlessAlice.startForAuthenticatedUser("alice-id");
+        roomlessAlice.setStatusListener(new PrivateChatService.StatusListener() {
+            @Override public java.util.concurrent.CompletableFuture<Boolean> requestPeerTrust(
+                    String claimedUserId, String fingerprint, String previousFingerprint) {
+                return java.util.concurrent.CompletableFuture.completedFuture(true);
+            }
+        });
+        try {
+            roomlessAlice.verifyPeerIdentity(
+                    "bob-id", PrivateChatInitiationContext.ROOMLESS_DIRECT_CHAT)
+                    .get(10, TimeUnit.SECONDS);
+            PrivateChatService.TransferResult result = roomlessAlice
+                    .sendPrivateText("alice-id", "bob-id", "room-less hello",
+                            PrivateChatInitiationContext.ROOMLESS_DIRECT_CHAT)
+                    .get(10, TimeUnit.SECONDS);
+            assertThat(result).isNotNull();
+            assertThat(result.acknowledged()).isTrue();
+            assertThat(textReceived.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(receivedSender.get()).isEqualTo("alice-id");
+            assertThat(receivedText.get()).isEqualTo("room-less hello");
+            assertThat(lookupCalls).hasValue(0);
+        } finally {
+            roomlessAlice.stop();
+        }
+    }
+
+    @Test
+    void roomlessDirectChatDoesNotFallBackToPeerLookup() throws Exception {
+        // A missing presence endpoint is a room-less resolution failure, not a reason
+        // to silently switch to the room-member lookup protocol.
+        PresenceService presence = new PresenceService(new AppProperties());
+        PrivateChatService fallbackAlice = createServiceWithPresence(
+                "alice-fallback", 0, PeerTrustStore.inMemory(), userId -> {
+                    lookupCalls.incrementAndGet();
+                    if (!"bob-id".equals(userId)) {
+                        return CompletableFuture.failedFuture(
+                                new IllegalStateException("unknown peer"));
+                    }
+                    return CompletableFuture.completedFuture(
+                            new PeerEndpoint("127.0.0.1", bob.getPort()));
+                }, presence);
+        fallbackAlice.startForAuthenticatedUser("alice-id");
+        fallbackAlice.setStatusListener(new PrivateChatService.StatusListener() {
+            @Override public java.util.concurrent.CompletableFuture<Boolean> requestPeerTrust(
+                    String claimedUserId, String fingerprint, String previousFingerprint) {
+                return java.util.concurrent.CompletableFuture.completedFuture(true);
+            }
+        });
+        try {
+            assertThatThrownBy(() -> fallbackAlice
+                    .sendPrivateText("alice-id", "bob-id", "no fallback",
+                            PrivateChatInitiationContext.ROOMLESS_DIRECT_CHAT)
+                    .get(10, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(IllegalStateException.class);
+            assertThat(lookupCalls).hasValue(0);
+        } finally {
+            fallbackAlice.stop();
+        }
+    }
+
+    @Test
+    void roomPrivateDmUsesPeerLookupEvenWhenPresenceHasEndpoint() throws Exception {
+        PresenceService presence = new PresenceService(new AppProperties());
+        presence.recordBeacon(new com.sharewithus.discovery.model.BeaconPayload(
+                com.sharewithus.discovery.model.BeaconPayload.TYPE_BEACON,
+                "bob-id", "Bob", 5000, bob.getPort(), 8080, List.of(), System.currentTimeMillis()),
+                "127.0.0.1");
+        PrivateChatService roomAlice = createServiceWithPresence(
+                "alice-room", 0, PeerTrustStore.inMemory(), userId -> {
+                    lookupCalls.incrementAndGet();
+                    return CompletableFuture.completedFuture(
+                            new PeerEndpoint("127.0.0.1", bob.getPort()));
+                }, presence);
+        roomAlice.startForAuthenticatedUser("alice-id");
+        roomAlice.setStatusListener(new PrivateChatService.StatusListener() {
+            @Override public CompletableFuture<Boolean> requestPeerTrust(
+                    String claimedUserId, String fingerprint, String previousFingerprint) {
+                return CompletableFuture.completedFuture(true);
+            }
+        });
+        try {
+            PrivateChatService.TransferResult result = roomAlice.sendPrivateText(
+                            "alice-id", "bob-id", "room private hello",
+                            PrivateChatInitiationContext.ROOM_PRIVATE_DM)
+                    .get(10, TimeUnit.SECONDS);
+            assertThat(result.acknowledged()).isTrue();
+            assertThat(textReceived.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(receivedText.get()).isEqualTo("room private hello");
+            assertThat(lookupCalls).hasValue(1);
+        } finally {
+            roomAlice.stop();
+        }
+    }
+
+    @Test
+    void offlinePeerFailsWithoutConnecting() throws Exception {
+        PresenceService presence = new PresenceService(new AppProperties());
+        // Bob is offline (no beacon recorded) and gateway has no endpoint either.
+        PrivateChatService isolated = createServiceWithPresence(
+                "alice-isolated", 0, PeerTrustStore.inMemory(), userId ->
+                        CompletableFuture.failedFuture(
+                                new IllegalStateException("Target peer not found")),
+                presence);
+        isolated.startForAuthenticatedUser("alice-id");
+        try {
+            assertThatThrownBy(() -> isolated
+                    .sendPrivateText("alice-id", "ghost-id", "hi").get(10, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(Exception.class);
+            assertThat(isolated.activeConnectionCount()).isZero();
+        } finally {
+            isolated.stop();
+        }
+    }
+
+    private PrivateChatService createServiceWithPresence(String name, int port,
+            PeerTrustStore trustStore, PeerLookupGateway gateway,
+            PresenceService presence) throws Exception {
+        AppProperties properties = new AppProperties();
+        properties.getPorts().setTls(port);
+        properties.getSecurity().setTransferTimeoutMs(2_000);
+        properties.getStorage().setDir(tempDir.resolve(name).toString());
+        TlsKeyStoreManager keyStore = new TlsKeyStoreManager(
+                tempDir.resolve(name + ".p12"), ("test-password-" + name).toCharArray());
+        javax.net.ssl.TrustManager[] trustManagers = {
+                new com.sharewithus.crypto.ProvisionalSelfSignedTrustManager()
+        };
+        PrivateFrameCodec codec = new PrivateFrameCodec(properties);
+        PrivateTlsPeer peer = new PrivateTlsPeer(properties, codec,
+                keyStore.createSslContext(trustManagers));
+        return new PrivateChatService(peer, properties, trustStore, gateway, presence);
     }
 
     private static int findClosedPort() throws IOException {

@@ -2,6 +2,8 @@ package com.sharewithus.transfer;
 
 import com.sharewithus.config.AppProperties;
 import com.sharewithus.crypto.CryptoHelper;
+import com.sharewithus.discovery.PresenceService;
+import com.sharewithus.discovery.model.PeerStatus;
 
 import javax.net.ssl.SSLSocket;
 import javax.crypto.spec.SecretKeySpec;
@@ -17,6 +19,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -91,6 +94,8 @@ public class PrivateChatService {
     private static final int MAX_PRIVATE_TEXT_BYTES = 64 * 1024;
     private static final int SESSION_KEY_BYTES = 32;
     private static final long PEER_TRUST_APPROVAL_TIMEOUT_SECONDS = 120;
+    private static final long DEFAULT_PEER_TRUST_APPROVAL_TIMEOUT_MILLIS =
+            TimeUnit.SECONDS.toMillis(PEER_TRUST_APPROVAL_TIMEOUT_SECONDS);
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
     /** Package-scoped raw protocol callbacks used by transport tests only. */
@@ -140,6 +145,8 @@ public class PrivateChatService {
                                         long encryptedBytes) { }
         default void onTransferProgress(SSLSocket socket, TransferProgress progress) { }
         default void onPrivateTextReceived(SSLSocket socket, String senderId, String text) { }
+        default void onPrivateTextHistoryFailure(
+                SSLSocket socket, String senderId, String reason) { }
         default void onPrivateFileReceived(SSLSocket socket, ReceivedFileSummary summary) { }
         default void onProtocolError(SSLSocket socket, String reason) { }
     }
@@ -220,8 +227,14 @@ public class PrivateChatService {
     private final long maxFileSizeBytes;
     private final PeerTrustStore peerTrustStore;
     private final PeerLookupGateway peerLookupGateway;
+    private final PresenceService presenceService;
+    private final long peerTrustApprovalTimeoutMillis;
 
     private final Map<SSLSocket, ConnectionState> connections = new ConcurrentHashMap<>();
+    private final Map<SSLSocket, CompletableFuture<Boolean>> pendingPeerApprovals =
+            new ConcurrentHashMap<>();
+    private final Map<CompletableFuture<?>, SSLSocket> outboundOperationSockets =
+            new ConcurrentHashMap<>();
     private final Set<Thread> readerThreads = ConcurrentHashMap.newKeySet();
     private volatile boolean running = false;
     private volatile Listener listener;
@@ -243,10 +256,33 @@ public class PrivateChatService {
                               AppProperties appProperties,
                               PeerTrustStore peerTrustStore,
                               PeerLookupGateway peerLookupGateway) {
+        this(peer, appProperties, peerTrustStore, peerLookupGateway, null);
+    }
+
+    public PrivateChatService(PrivateTlsPeer peer,
+                              AppProperties appProperties,
+                              PeerTrustStore peerTrustStore,
+                              PeerLookupGateway peerLookupGateway,
+                              PresenceService presenceService) {
+        this(peer, appProperties, peerTrustStore, peerLookupGateway, presenceService,
+                DEFAULT_PEER_TRUST_APPROVAL_TIMEOUT_MILLIS);
+    }
+
+    PrivateChatService(PrivateTlsPeer peer,
+                       AppProperties appProperties,
+                       PeerTrustStore peerTrustStore,
+                       PeerLookupGateway peerLookupGateway,
+                       PresenceService presenceService,
+                       long peerTrustApprovalTimeoutMillis) {
         this.peer = Objects.requireNonNull(peer, "PrivateTlsPeer must not be null");
         this.appProperties = Objects.requireNonNull(appProperties, "AppProperties must not be null");
         this.peerTrustStore = Objects.requireNonNull(peerTrustStore, "PeerTrustStore must not be null");
+        if (peerTrustApprovalTimeoutMillis <= 0) {
+            throw new IllegalArgumentException("Peer trust approval timeout must be positive");
+        }
         this.peerLookupGateway = peerLookupGateway;
+        this.presenceService = presenceService;
+        this.peerTrustApprovalTimeoutMillis = peerTrustApprovalTimeoutMillis;
         this.maxFileSizeBytes = Math.min(
                 PrivateFileTransfer.MAX_FILE_SIZE_BYTES,
                 appProperties.getFiles().getMaxSizeBytes());
@@ -384,6 +420,7 @@ public class PrivateChatService {
                 closeQuietly(state.socket);
             }
         }
+        pendingPeerApprovals.values().forEach(approval -> approval.cancel(false));
         peer.stop();
 
         for (Thread thread : readerThreads) {
@@ -426,6 +463,12 @@ public class PrivateChatService {
      * sending a message, file, or session key.
      */
     public CompletableFuture<Void> verifyPeerIdentity(String recipientUserId) {
+        return verifyPeerIdentity(recipientUserId,
+                PrivateChatInitiationContext.ROOM_PRIVATE_DM);
+    }
+
+    public CompletableFuture<Void> verifyPeerIdentity(
+            String recipientUserId, PrivateChatInitiationContext context) {
         if (!running) {
             return CompletableFuture.failedFuture(
                     new IllegalStateException("PrivateChatService is not running"));
@@ -435,9 +478,10 @@ public class PrivateChatService {
                         > PrivateFrameCodec.MAX_SENDER_ID_BYTES) {
             return CompletableFuture.failedFuture(new IllegalArgumentException("Invalid recipient user ID"));
         }
-        if (peerLookupGateway == null) {
-            return CompletableFuture.failedFuture(
-                    new IllegalStateException("Peer lookup service is unavailable"));
+        try {
+            requireResolver(context);
+        } catch (RuntimeException e) {
+            return CompletableFuture.failedFuture(e);
         }
 
         ExecutorService executor = outboundExecutor;
@@ -448,29 +492,29 @@ public class PrivateChatService {
 
         String normalizedRecipient = recipientUserId.trim();
         CompletableFuture<Void> completion = new CompletableFuture<>();
+        completion.whenComplete((ignored, error) -> {
+            if (completion.isCancelled()) {
+                closeCancelledOutboundOperation(completion);
+            }
+        });
         try {
             executor.execute(() -> {
                 SSLSocket socket = null;
                 Throwable failure = null;
                 try {
-                    CompletableFuture<PeerEndpoint> lookup =
-                            peerLookupGateway.lookup(normalizedRecipient);
-                    if (lookup == null) {
-                        throw new IllegalStateException("Peer lookup returned no result");
+                    PeerEndpoint endpoint = resolvePeerEndpoint(normalizedRecipient, context);
+                    if (completion.isCancelled()) {
+                        return;
                     }
-                    PeerEndpoint endpoint = lookup.get(5, TimeUnit.SECONDS);
                     if (endpoint == null || !endpoint.isPlausible()) {
-                        throw new IllegalStateException("Peer lookup returned an invalid endpoint");
+                        throw new IllegalStateException("Peer endpoint could not be resolved");
                     }
                     socket = connectToPeer(endpoint.host().trim(), endpoint.tlsPort());
+                    trackOutboundOperation(completion, socket);
+                    if (completion.isCancelled()) {
+                        return;
+                    }
                     verifyPeerIdentity(socket, normalizedRecipient);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    failure = new IOException("Peer identity verification was interrupted", e);
-                } catch (ExecutionException e) {
-                    failure = e.getCause() == null ? e : e.getCause();
-                } catch (TimeoutException e) {
-                    failure = new TimeoutException("Peer lookup timed out");
                 } catch (IOException | RuntimeException e) {
                     failure = e;
                 } finally {
@@ -551,6 +595,13 @@ public class PrivateChatService {
     /** Resolves the recipient through Member 2 before opening the direct TLS connection. */
     public CompletableFuture<TransferResult> sendPrivateText(
             String senderId, String recipientUserId, String text) {
+        return sendPrivateText(senderId, recipientUserId, text,
+                PrivateChatInitiationContext.ROOM_PRIVATE_DM);
+    }
+
+    public CompletableFuture<TransferResult> sendPrivateText(
+            String senderId, String recipientUserId, String text,
+            PrivateChatInitiationContext context) {
         if (text == null || text.isBlank()) {
             return CompletableFuture.failedFuture(new IllegalArgumentException("Message must not be blank"));
         }
@@ -559,18 +610,25 @@ public class PrivateChatService {
             return CompletableFuture.failedFuture(new IllegalArgumentException(
                     "Private text exceeds the 64 KiB limit"));
         }
-        return submitPrivateTransferUsingLookup(senderId, recipientUserId,
-                PrivateFrame.TransferType.TEXT, null, content);
+        return submitPrivateTransferUsingEndpointStrategy(senderId, recipientUserId,
+                PrivateFrame.TransferType.TEXT, null, content, context);
     }
 
     /** Resolves the recipient through Member 2 before opening the direct TLS connection. */
     public CompletableFuture<TransferResult> sendPrivateFile(
             String senderId, String recipientUserId, Path sourceFile) {
+        return sendPrivateFile(senderId, recipientUserId, sourceFile,
+                PrivateChatInitiationContext.ROOM_PRIVATE_DM);
+    }
+
+    public CompletableFuture<TransferResult> sendPrivateFile(
+            String senderId, String recipientUserId, Path sourceFile,
+            PrivateChatInitiationContext context) {
         if (sourceFile == null) {
             return CompletableFuture.failedFuture(new IllegalArgumentException("File must not be null"));
         }
-        return submitPrivateTransferUsingLookup(senderId, recipientUserId,
-                PrivateFrame.TransferType.FILE, sourceFile, null);
+        return submitPrivateTransferUsingEndpointStrategy(senderId, recipientUserId,
+                PrivateFrame.TransferType.FILE, sourceFile, null, context);
     }
 
     /** Direct-endpoint overload retained for package-level transport tests. */
@@ -598,9 +656,9 @@ public class PrivateChatService {
                 PrivateFrame.TransferType.FILE, sourceFile, null);
     }
 
-    private CompletableFuture<TransferResult> submitPrivateTransferUsingLookup(
+    private CompletableFuture<TransferResult> submitPrivateTransferUsingEndpointStrategy(
             String senderId, String recipientUserId, PrivateFrame.TransferType type,
-            Path sourceFile, byte[] textBytes) {
+            Path sourceFile, byte[] textBytes, PrivateChatInitiationContext context) {
         if (!running) {
             return CompletableFuture.failedFuture(
                     new IllegalStateException("PrivateChatService is not running"));
@@ -618,9 +676,10 @@ public class PrivateChatService {
                         > PrivateFrameCodec.MAX_SENDER_ID_BYTES) {
             return CompletableFuture.failedFuture(new IllegalArgumentException("Invalid recipient user ID"));
         }
-        if (peerLookupGateway == null) {
-            return CompletableFuture.failedFuture(
-                    new IllegalStateException("Peer lookup service is unavailable"));
+        try {
+            requireResolver(context);
+        } catch (RuntimeException e) {
+            return CompletableFuture.failedFuture(e);
         }
 
         ExecutorService executor = outboundExecutor;
@@ -630,28 +689,24 @@ public class PrivateChatService {
         }
 
         CompletableFuture<TransferResult> completion = new CompletableFuture<>();
+        completion.whenComplete((result, error) -> {
+            if (completion.isCancelled()) {
+                closeCancelledOutboundOperation(completion);
+            }
+        });
         try {
             executor.execute(() -> {
                 try {
-                    CompletableFuture<PeerEndpoint> lookup =
-                            peerLookupGateway.lookup(recipientUserId.trim());
-                    if (lookup == null) {
-                        throw new IllegalStateException("Peer lookup returned no result");
+                    PeerEndpoint endpoint = resolvePeerEndpoint(recipientUserId.trim(), context);
+                    if (completion.isCancelled()) {
+                        return;
                     }
-                    PeerEndpoint endpoint = lookup.get(5, TimeUnit.SECONDS);
                     if (endpoint == null || !endpoint.isPlausible()) {
-                        throw new IllegalStateException("Peer lookup returned an invalid endpoint");
+                        throw new IllegalStateException("Peer endpoint could not be resolved");
                     }
                     runPrivateTransfer(endpoint.host().trim(), endpoint.tlsPort(),
                             senderId.trim(), recipientUserId.trim(), type,
                             sourceFile, textBytes, completion);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    completion.completeExceptionally(new IOException("Peer lookup interrupted", e));
-                } catch (ExecutionException e) {
-                    completion.completeExceptionally(e.getCause() == null ? e : e.getCause());
-                } catch (TimeoutException e) {
-                    completion.completeExceptionally(new TimeoutException("Peer lookup timed out"));
                 } catch (RuntimeException e) {
                     completion.completeExceptionally(e);
                 }
@@ -688,6 +743,11 @@ public class PrivateChatService {
         }
 
         CompletableFuture<TransferResult> completion = new CompletableFuture<>();
+        completion.whenComplete((result, error) -> {
+            if (completion.isCancelled()) {
+                closeCancelledOutboundOperation(completion);
+            }
+        });
         ExecutorService executor = outboundExecutor;
         if (executor == null || executor.isShutdown()) {
             return CompletableFuture.failedFuture(
@@ -701,6 +761,59 @@ public class PrivateChatService {
             completion.completeExceptionally(e);
         }
         return completion;
+    }
+
+    /** Resolves strictly through the endpoint source associated with the selected entry point. */
+    private void requireResolver(PrivateChatInitiationContext context) {
+        if (context == null) {
+            throw new IllegalArgumentException("Private chat initiation context is required");
+        }
+        if (context == PrivateChatInitiationContext.ROOM_PRIVATE_DM
+                && peerLookupGateway == null) {
+            throw new IllegalStateException("Room-based peer lookup service is unavailable");
+        }
+        if (context == PrivateChatInitiationContext.ROOMLESS_DIRECT_CHAT
+                && presenceService == null) {
+            throw new IllegalStateException("LAN peer presence is unavailable");
+        }
+    }
+
+    private PeerEndpoint resolvePeerEndpoint(
+            String userId, PrivateChatInitiationContext context) {
+        requireResolver(context);
+        if (context == PrivateChatInitiationContext.ROOMLESS_DIRECT_CHAT) {
+            PeerStatus peer = presenceService.getPeerStatus(userId).orElse(null);
+            if (peer == null || !peer.online()) {
+                throw new IllegalStateException("Peer is not currently online in LAN presence");
+            }
+            PeerEndpoint endpoint = new PeerEndpoint(peer.ip(), peer.tlsPort());
+            if (!endpoint.isPlausible()) {
+                throw new IllegalStateException("LAN presence returned an invalid peer endpoint");
+            }
+            return endpoint;
+        }
+        try {
+            CompletableFuture<PeerEndpoint> lookup = peerLookupGateway.lookup(userId);
+            if (lookup == null) {
+                throw new IllegalStateException("Peer lookup returned no result");
+            }
+            PeerEndpoint endpoint = lookup.get(5, TimeUnit.SECONDS);
+            if (endpoint == null || !endpoint.isPlausible()) {
+                throw new IllegalStateException("Peer lookup returned an invalid endpoint");
+            }
+            return endpoint;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Peer lookup interrupted", e);
+        } catch (java.util.concurrent.ExecutionException e) {
+            Throwable cause = e.getCause() == null ? e : e.getCause();
+            if (cause instanceof RuntimeException re) {
+                throw re;
+            }
+            throw new IllegalStateException("Peer lookup failed", cause);
+        } catch (java.util.concurrent.TimeoutException e) {
+            throw new IllegalStateException("Peer lookup timed out", e);
+        }
     }
 
     private void runPrivateTransfer(
@@ -727,6 +840,10 @@ public class PrivateChatService {
                     new CryptoHelper(), new SecretKeySpec(keyBytes, "AES"));
 
             socket = connectToPeer(host, port);
+            trackOutboundOperation(completion, socket);
+            if (completion.isCancelled()) {
+                return;
+            }
             verifyPeerIdentity(socket, recipientUserId);
             state = requireState(socket);
             state.outboundCompletion = completion;
@@ -1144,6 +1261,11 @@ public class PrivateChatService {
     private void cleanupConnection(ConnectionState state) {
         readerThreads.remove(Thread.currentThread());
         connections.remove(state.socket, state);
+        CompletableFuture<Boolean> pendingApproval =
+                pendingPeerApprovals.remove(state.socket);
+        if (pendingApproval != null) {
+            pendingApproval.cancel(false);
+        }
         if (!state.closeNotified.compareAndSet(false, true)) {
             closeQuietly(state.socket);
             return;
@@ -1278,15 +1400,30 @@ public class PrivateChatService {
         if (approval == null) {
             throw new IOException("Peer identity approval could not be requested");
         }
+        CompletableFuture<Boolean> existing = pendingPeerApprovals.putIfAbsent(socket, approval);
+        if (existing != null) {
+            approval.cancel(false);
+            throw new IOException("A peer identity approval is already pending for this connection");
+        }
         final boolean approved;
         try {
-            approved = approval.get(PEER_TRUST_APPROVAL_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            approved = approval.get(peerTrustApprovalTimeoutMillis, TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            approval.cancel(false);
             throw new IOException("Peer identity approval was interrupted", e);
-        } catch (java.util.concurrent.ExecutionException
-                 | java.util.concurrent.TimeoutException e) {
+        } catch (java.util.concurrent.TimeoutException e) {
+            approval.cancel(false);
+            throw new IOException("Peer identity approval timed out", e);
+        } catch (CancellationException e) {
+            throw new IOException("Peer identity approval was cancelled", e);
+        } catch (ExecutionException e) {
             throw new IOException("Peer identity approval did not complete", e);
+        } finally {
+            pendingPeerApprovals.remove(socket, approval);
+        }
+        if (!running || socket.isClosed()) {
+            throw new IOException("Connection ended before peer identity approval completed");
         }
         if (!approved) {
             throw new SecurityException("Peer certificate was not approved for user " + peerUserId);
@@ -1297,6 +1434,37 @@ public class PrivateChatService {
             throw new IOException("Approved peer certificate could not be pinned");
         }
         notifyPeerIdentityVerified(socket, peerUserId, fingerprint);
+    }
+
+    private void trackOutboundOperation(CompletableFuture<?> completion, SSLSocket socket) {
+        outboundOperationSockets.put(completion, socket);
+        completion.whenComplete((result, error) -> {
+            outboundOperationSockets.remove(completion, socket);
+            if (completion.isCancelled()) {
+                closeCancelledOutboundOperation(completion, socket);
+            }
+        });
+        if (completion.isCancelled()) {
+            closeCancelledOutboundOperation(completion, socket);
+        }
+    }
+
+    private void closeCancelledOutboundOperation(CompletableFuture<?> completion) {
+        SSLSocket socket = outboundOperationSockets.get(completion);
+        if (socket != null) {
+            closeCancelledOutboundOperation(completion, socket);
+        }
+    }
+
+    private void closeCancelledOutboundOperation(
+            CompletableFuture<?> completion, SSLSocket socket) {
+        ConnectionState state = connections.get(socket);
+        if (state != null) {
+            cleanupConnection(state);
+        } else {
+            closeQuietly(socket);
+        }
+        outboundOperationSockets.remove(completion, socket);
     }
 
     private void rejectUnverifiedConnection(ConnectionState state, String reason) {

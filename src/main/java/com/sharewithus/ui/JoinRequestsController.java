@@ -9,6 +9,7 @@ import com.sharewithus.control.Room;
 import com.sharewithus.control.RoomMember;
 import com.sharewithus.control.RoomService;
 import com.sharewithus.discovery.PresenceService;
+import com.sharewithus.transfer.PrivateChatInitiationContext;
 import com.sharewithus.ui.components.PresenceBadge;
 import javafx.application.Platform;
 import javafx.fxml.FXML;
@@ -273,7 +274,8 @@ public class JoinRequestsController {
 
     private void openPrivateDm(RoomMember member) {
         if (recipientSelection != null && shellHost != null) {
-            recipientSelection.set(member.getUserId(), member.getUsername(), ShellSection.ACTIVE_ROOMS);
+            recipientSelection.set(member.getUserId(), member.getUsername(), ShellSection.ACTIVE_ROOMS,
+                    PrivateChatInitiationContext.ROOM_PRIVATE_DM);
             shellHost.navigateTo(ShellSection.DIRECT_CHATS);
         }
     }

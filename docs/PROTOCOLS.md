@@ -77,9 +77,10 @@ To handle partial TCP reads and multiple messages coalesced into a single read b
 
 Used for **private files** (up to 25 MB) and **private text messages** directly between sender and recipient.
 
-1. **Transport Security:** JSSE `SSLContext` (TLS 1.3) establishes an encrypted channel directly to `recipientIP:5001`.
-2. **Payload Encryption:** Content is additionally sealed with **AES-256-GCM** (with a 12-byte random IV and 128-bit authentication tag).
-3. **Integrity Check:** Sender computes the **SHA-256** digest of the plaintext file/message and sends it in the encrypted header; recipient verifies SHA-256 before writing to disk or displaying in JavaFX.
+1. **Endpoint Resolution:** Room-member DMs use TCP 5000 `PEER_LOOKUP`; room-less Direct Chats/Discovery DMs use the recipient's online UDP 5002 presence beacon (`ip` and advertised `tlsPort`). The selected route does not fall back to the other.
+2. **Transport Security and Identity:** JSSE `SSLContext` (TLS 1.3) establishes an encrypted channel directly to `recipientIP:5001`. First contact requires explicit approval of the peer certificate's SHA-256 fingerprint; later sessions compare against the stored pin. Presence and lookup responses are endpoint data, not identity proof.
+3. **Payload Encryption:** Content is additionally sealed with **AES-256-GCM** (with a 12-byte random IV and 128-bit authentication tag).
+4. **Integrity and History:** Private files are verified with SHA-256 before publication. Text conversation history is persisted locally on the sender and recipient devices, independently of the room host; private-file records in the Saved Area are separate. The transport ACK is sent before recipient history persistence completes, so it confirms transfer acceptance, not database durability.
 
 ---
 

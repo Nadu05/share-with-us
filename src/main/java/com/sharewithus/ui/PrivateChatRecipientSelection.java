@@ -1,6 +1,7 @@
 package com.sharewithus.ui;
 
 import com.sharewithus.common.ShellSection;
+import com.sharewithus.transfer.PrivateChatInitiationContext;
 import org.springframework.stereotype.Component;
 
 import java.util.concurrent.atomic.AtomicReference;
@@ -21,12 +22,21 @@ public class PrivateChatRecipientSelection {
     private final AtomicReference<PendingNavigation> pending = new AtomicReference<>();
 
     public void set(String userId, String displayName) {
-        set(userId, displayName, ShellSection.DIRECT_CHATS);
+        set(userId, displayName, ShellSection.DIRECT_CHATS,
+                PrivateChatInitiationContext.ROOMLESS_DIRECT_CHAT);
     }
 
     public void set(String userId, String displayName, ShellSection returnSection) {
+        set(userId, displayName, returnSection,
+                returnSection == ShellSection.ACTIVE_ROOMS
+                        ? PrivateChatInitiationContext.ROOM_PRIVATE_DM
+                        : PrivateChatInitiationContext.ROOMLESS_DIRECT_CHAT);
+    }
+
+    public void set(String userId, String displayName, ShellSection returnSection,
+                    PrivateChatInitiationContext context) {
         pending.set(new PendingNavigation(
-                new Selection(userId, displayName),
+                new Selection(userId, displayName, context),
                 returnSection == null ? ShellSection.DIRECT_CHATS : returnSection));
     }
 
@@ -41,7 +51,18 @@ public class PrivateChatRecipientSelection {
         return navigation == null ? null : navigation.selection();
     }
 
-    public record Selection(String userId, String displayName) { }
+    public record Selection(String userId, String displayName,
+                            PrivateChatInitiationContext context) {
+        public Selection(String userId, String displayName) {
+            this(userId, displayName, PrivateChatInitiationContext.ROOMLESS_DIRECT_CHAT);
+        }
+
+        public Selection {
+            if (context == null) {
+                context = PrivateChatInitiationContext.ROOMLESS_DIRECT_CHAT;
+            }
+        }
+    }
 
     public record PendingNavigation(Selection selection, ShellSection returnSection) { }
 }
