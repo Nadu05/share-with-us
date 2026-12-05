@@ -46,7 +46,8 @@ public class PrivateChatViewRegistrar {
                 controller.setBackAction(() -> shellHost.navigateTo(pending.returnSection()));
                 controller.setRecipient(
                         pending.selection().userId(),
-                        pending.selection().displayName());
+                        pending.selection().displayName(),
+                        pending.selection().context());
                 return conversation;
             } catch (IOException ex) {
                 throw new IllegalStateException("Failed to load Private Chat view: "

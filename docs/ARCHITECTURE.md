@@ -121,13 +121,20 @@ sequenceDiagram
     participant Host as Room Host (TCP 5000)
     participant Recip as Member C (TCP 5001)
 
-    Sender->>Host: TCP 5000 PEER_LOOKUP (recipientUserId)
-    Host-->>Sender: TCP 5000 PEER_INFO (recipientIP, port 5001)
+    alt DM started from a room member list
+        Sender->>Host: TCP 5000 PEER_LOOKUP (recipientUserId)
+        Host-->>Sender: TCP 5000 PEER_INFO (recipientIP, port 5001)
+    else Room-less Direct Chats or Discovery DM
+        Sender->>Sender: Resolve recipient from UDP 5002 presence beacon (ip, tlsPort)
+    end
     Note over Sender,Recip: Direct P2P connection (Host cannot read private data)
     Sender->>Recip: TCP 5001 JSSE TLS Handshake
+    Note over Sender,Recip: First contact requires explicit fingerprint approval; subsequent sessions use the pinned certificate
     Sender->>Recip: AES-256-GCM Encrypted Payload + SHA-256 Digest
     Recip->>Recip: Decrypt & Verify SHA-256
     Recip-->>Sender: TCP 5001 TRANSFER_ACK (OK)
+    Recip->>Recip: Persist private text on recipient device
+    Sender->>Sender: Persist private text in local conversation history
 ```
 
 ### 3.4 HTTP 8080 Download Link & Ownership Transfer

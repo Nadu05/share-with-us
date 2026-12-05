@@ -8,6 +8,7 @@ import com.sharewithus.discovery.DiscoveryService;
 import com.sharewithus.discovery.PresenceService;
 import com.sharewithus.discovery.model.DiscoveredRoom;
 import com.sharewithus.discovery.model.PeerStatus;
+import com.sharewithus.transfer.PrivateChatInitiationContext;
 import com.sharewithus.ui.components.PresenceBadge;
 import javafx.application.Platform;
 import javafx.fxml.FXML;
@@ -295,7 +296,8 @@ public class DiscoveryController {
         PrivateChatRecipientSelection selection = recipientSelectionProvider.getIfAvailable();
         ShellHost shellHost = shellHostProvider.getIfAvailable();
         if (selection != null && shellHost != null) {
-            selection.set(peer.userId(), peer.username(), ShellSection.DISCOVERY);
+            selection.set(peer.userId(), peer.username(), ShellSection.DISCOVERY,
+                    PrivateChatInitiationContext.ROOMLESS_DIRECT_CHAT);
             shellHost.navigateTo(ShellSection.DIRECT_CHATS);
         } else {
             showFeedback("Direct chat target ready: " + peer.username() + " (" + peer.ip() + ":" + peer.tlsPort() + ")");

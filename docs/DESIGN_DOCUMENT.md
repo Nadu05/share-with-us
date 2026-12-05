@@ -59,12 +59,13 @@ There is **no central server**: the host's device runs the room. The networking 
 - **FR-9:** A member can send a text message to the whole room (TCP 5000).
 - **FR-10:** A member can send a file (up to 25 MB, any type) to the whole room (TCP 5000, SHA-256 verified).
 - **FR-11:** A member can send a file privately to one other member directly via **TCP 5001** (TLS + AES/GCM + SHA-256).
-- **FR-12:** A member can send a private text message to one other member directly via **TCP 5001** (encrypted).
+- **FR-12:** A member can send a private text message to one other member directly via **TCP 5001** (encrypted), either from a room member list or from room-less Direct Chats/Discovery.
 - **FR-13:** A member can create a temporary **HTTP 8080** token-based download link for a file so it can be fetched from any browser on the same LAN.
 
 ### 4.4 History and Saving
 - **FR-14:** Group messages and group file records older than 7 days are deleted automatically from the host. Items a user saved locally are kept.
 - **FR-15:** A user can save any message or file they can see into a local Saved area (no hard limit beyond local disk space) or download it.
+- Private text conversation history is stored locally on the sender and recipient devices, not by the room host. This history is separate from private-file entries in the Saved Area.
 
 ### 4.5 Membership Control & Host Lifecycle
 - **FR-16:** A member can leave a room.

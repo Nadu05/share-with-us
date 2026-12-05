@@ -13,10 +13,14 @@ import java.util.Objects;
 public final class PrivateChatNetworkLifecycleListener implements NetworkLifecycleListener {
 
     private final ObjectProvider<PrivateChatService> serviceProvider;
+    private final PrivateChatEventCoordinator eventCoordinator;
     private volatile PrivateChatService service;
 
-    public PrivateChatNetworkLifecycleListener(ObjectProvider<PrivateChatService> serviceProvider) {
+    public PrivateChatNetworkLifecycleListener(
+            ObjectProvider<PrivateChatService> serviceProvider,
+            PrivateChatEventCoordinator eventCoordinator) {
         this.serviceProvider = Objects.requireNonNull(serviceProvider);
+        this.eventCoordinator = Objects.requireNonNull(eventCoordinator);
     }
 
     @Override
@@ -25,11 +29,16 @@ public final class PrivateChatNetworkLifecycleListener implements NetworkLifecyc
             throw new IllegalArgumentException("An authenticated user session is required");
         }
         PrivateChatService current = serviceProvider.getObject();
-        service = current;
+        eventCoordinator.attach(current, session);
         try {
             current.startForAuthenticatedUser(session.userId());
+            service = current;
         } catch (IOException e) {
+            eventCoordinator.detach(current);
             throw new IllegalStateException("Could not start the private TLS listener", e);
+        } catch (RuntimeException e) {
+            eventCoordinator.detach(current);
+            throw e;
         }
     }
 
@@ -38,6 +47,7 @@ public final class PrivateChatNetworkLifecycleListener implements NetworkLifecyc
         PrivateChatService current = service;
         service = null;
         if (current != null) {
+            eventCoordinator.detach(current);
             current.stop();
         }
     }

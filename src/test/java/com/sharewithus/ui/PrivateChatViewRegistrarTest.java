@@ -30,7 +30,6 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 
@@ -155,6 +154,8 @@ class PrivateChatViewRegistrarTest {
                 });
         presenceStub = new StubPresenceService(props);
         ctx.getBeanFactory().registerSingleton("presenceService", presenceStub);
+        ctx.getBeanFactory().registerSingleton(
+                "discoveryService", new DiscoveryService(props, presenceStub));
         recipientSelection = new PrivateChatRecipientSelection();
         ctx.getBeanFactory().registerSingleton("privateChatRecipientSelection", recipientSelection);
         if (lookupGateway != null) {
@@ -372,7 +373,9 @@ class PrivateChatViewRegistrarTest {
             assertThat(root.getStylesheets())
                     .anyMatch(stylesheet -> stylesheet.endsWith("/styles/direct-chats-selection.css"));
             assertThat(((Label) root.lookup("#emptyStateTitleLabel")).getText())
-                    .isEqualTo("No users are online right now");
+                    .isEqualTo("LAN discovery is not running");
+            assertThat(((Label) root.lookup("#emptyStateSubtitleLabel")).getText())
+                    .contains("UDP port bind error");
         }
     }
 
@@ -457,8 +460,7 @@ class PrivateChatViewRegistrarTest {
             Parent conversation = mountedSection(mainWindow);
             assertCanonicalDirectChatView(conversation, "Dave");
             assertThat(conversation.lookup("#conversationPane").isVisible()).isTrue();
-            assertThat(((Label) conversation.lookup("#peerEndpointLabel")).getText())
-                    .isEqualTo("Endpoint: 192.168.1.21:5001");
+            assertThat(conversation.lookup("#peerEndpointLabel")).isNull();
             verify(history, timeout(2000)).loadConversation("user-1", "peer-dave");
 
             Button back = (Button) conversation.lookup("#backToMembersButton");
@@ -615,11 +617,6 @@ class PrivateChatViewRegistrarTest {
             presenceField.setAccessible(true);
             javafx.scene.control.Label presenceLabel =
                     (javafx.scene.control.Label) presenceField.get(controller);
-            java.lang.reflect.Field endpointField =
-                    PrivateChatController.class.getDeclaredField("peerEndpointLabel");
-            endpointField.setAccessible(true);
-            javafx.scene.control.Label endpointLabel =
-                    (javafx.scene.control.Label) endpointField.get(controller);
             javafx.scene.control.Label peerPresenceDot =
                     controllerLabel(controller, "peerPresenceDot");
             javafx.scene.control.Label peerName =
@@ -643,104 +640,82 @@ class PrivateChatViewRegistrarTest {
             assertThat(recipientHeader.lookup("#presenceLabel")).isSameAs(presenceLabel);
             assertThat(recipientHeader.lookup("#securityBadgeLabel")).isSameAs(securityBadgeLabel);
             assertThat(rootRef.get().lookup("#peerPresenceStatusLabel")).isNull();
+            assertThat(rootRef.get().lookup("#peerEndpointLabel")).isNull();
+            assertThat(rootRef.get().lookup("#composerPresenceBadge")).isNull();
             java.util.concurrent.atomic.AtomicBoolean uiUpdatesOnFxThread =
                     new java.util.concurrent.atomic.AtomicBoolean(true);
             presenceLabel.textProperty().addListener((observable, oldText, newText) ->
                     uiUpdatesOnFxThread.compareAndSet(true, Platform.isFxApplicationThread()));
 
-            // No recipient yet — honest placeholder, never a fabricated endpoint.
+            // No recipient yet — honest placeholder.
             onFxThread(() -> { controller.setRecipient(null, null); return null; });
             assertThat(presenceLabel.getText()).isEqualTo("Presence: none selected");
             assertThat(connectionStatusLabel.getText()).isEqualTo("Waiting for recipient");
-            assertThat(endpointLabel.getText()).isEqualTo("Endpoint: unavailable")
-                    .doesNotContain("IP:5001");
-            assertThat(endpointLabel.isVisible()).isFalse();
-            assertThat(endpointLabel.isManaged()).isFalse();
-            assertThat(controllerLabel(controller, "composerPresenceBadge").getText())
-                    .isEqualTo("NO RECIPIENT");
 
             // Online peer: presence reflects discovery only.
             presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
                     "peer-1", "Alice", "192.168.1.10", 5000, 5001, 8080, true, 1L));
             onFxThread(() -> { controller.setRecipient("peer-1", "Alice"); return null; });
-            assertThat(presenceLabel.getText()).contains("online");
-            assertThat(presenceLabel.getText()).contains("not a verified connection");
+            assertThat(presenceLabel.getText()).isEqualTo("Online");
             assertThat(connectionStatusLabel.getText()).isEqualTo("Recipient selected");
-            assertThat(endpointLabel.getText()).isEqualTo("Endpoint: 192.168.1.10:5001");
-            assertThat(endpointLabel.isVisible()).isTrue();
-            assertThat(endpointLabel.isManaged()).isTrue();
-            assertThat(controllerLabel(controller, "composerPresenceBadge").getText())
-                    .isEqualTo("PEER ONLINE");
             assertThat(controllerLabel(controller, "peerAvatarLabel").getText()).isEqualTo("A");
             assertThat(presenceStub.listenerCount()).isEqualTo(1);
 
             PrivateChatService service = mock(PrivateChatService.class);
             java.lang.reflect.Method installListener =
                     PrivateChatController.class.getDeclaredMethod(
-                            "installServiceListener", PrivateChatService.class);
+                            "createViewObserver", PrivateChatService.class);
             installListener.setAccessible(true);
             onFxThread(() -> {
                 installListener.invoke(controller, service);
                 return null;
             });
-            ArgumentCaptor<PrivateChatService.StatusListener> listenerCaptor =
-                    ArgumentCaptor.forClass(PrivateChatService.StatusListener.class);
-            verify(service).setStatusListener(listenerCaptor.capture());
+            PrivateChatService.StatusListener installedListener = controllerField(
+                    controller, "installedListener", PrivateChatService.StatusListener.class);
             javax.net.ssl.SSLSocket socket = mock(javax.net.ssl.SSLSocket.class);
             when(socket.getInetAddress()).thenReturn(
                     java.net.InetAddress.getByName("203.0.113.8"));
             when(socket.getPort()).thenReturn(5001);
             onFxThread(() -> {
-                listenerCaptor.getValue().onConnectionOpened(socket);
+                installedListener.onConnectionOpened(socket);
                 return null;
             });
-            assertThat(endpointLabel.getText()).isEqualTo("Endpoint: 192.168.1.10:5001");
             onFxThread(() -> {
-                listenerCaptor.getValue().onPeerIdentityVerified(socket, "another-peer", "fingerprint");
+                installedListener.onPeerIdentityVerified(socket, "another-peer", "fingerprint");
                 return null;
             });
             assertThat(controllerLabel(controller, "securityBadgeLabel").getText())
                     .contains("Verifying Peer");
             onFxThread(() -> {
-                listenerCaptor.getValue().onPeerIdentityVerified(socket, "peer-1", "fingerprint");
+                installedListener.onPeerIdentityVerified(socket, "peer-1", "fingerprint");
                 return null;
             });
             assertThat(controllerLabel(controller, "securityBadgeLabel").getText())
-                    .isEqualTo("TLS + Peer Certificate Pinned");
+                    .isEqualTo("TLS 1.3 Active • Certificate Verified");
 
             // Listener notifications arrive from the discovery thread and update controls on FX.
             presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
                     "peer-1", "Alice", "192.168.1.10", 5000, 5001, 8080, false, 2L));
             onFxThread(() -> null);
             assertThat(presenceLabel.getText()).isEqualTo("Presence: offline");
-            assertThat(endpointLabel.getText()).isEqualTo("Endpoint: unavailable");
-            assertThat(endpointLabel.isVisible()).isFalse();
-            assertThat(endpointLabel.isManaged()).isFalse();
-            assertThat(controllerLabel(controller, "composerPresenceBadge").getText())
-                    .isEqualTo("PEER OFFLINE");
 
             // An online flag cannot expose an invalid endpoint.
             presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
                     "peer-1", "Alice", "not-an-ip", 5000, 70000, 8080, true, 3L));
             onFxThread(() -> null);
-            assertThat(presenceLabel.getText()).contains("online");
-            assertThat(endpointLabel.getText()).isEqualTo("Endpoint: unavailable");
+            assertThat(presenceLabel.getText()).isEqualTo("Online");
 
-            // No current presence data and changing recipients both clear prior endpoint data.
+            // No current presence data and changing recipients both clear prior state.
             presenceStub.setStatus(null);
             onFxThread(() -> null);
             assertThat(presenceLabel.getText()).isEqualTo("Presence: unavailable");
-            assertThat(endpointLabel.getText()).isEqualTo("Endpoint: unavailable");
-            assertThat(controllerLabel(controller, "composerPresenceBadge").getText())
-                    .isEqualTo("PRESENCE UNAVAILABLE");
             presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
                     "peer-1", "Alice", "192.168.1.10", 5000, 5001, 8080, true, 4L));
             onFxThread(() -> null);
             onFxThread(() -> { controller.setRecipient("peer-2", "Bob"); return null; });
             assertThat(presenceLabel.getText()).isEqualTo("Presence: unavailable");
-            assertThat(endpointLabel.getText()).isEqualTo("Endpoint: unavailable");
             Label securityBadge = controllerLabel(controller, "securityBadgeLabel");
-            assertThat(securityBadge.getText()).isEqualTo("Security Pending • Identity Unverified");
+            assertThat(securityBadge.getText()).isEqualTo("Identity Not Verified");
             assertThat(securityBadge.getStyleClass()).contains("private-chat-status-pending");
             assertThat(uiUpdatesOnFxThread).isTrue();
 
@@ -792,6 +767,325 @@ class PrivateChatViewRegistrarTest {
     }
 
     @Test
+    @DisplayName("pinned idle badge reflects per-message TLS; active socket is never mislabeled")
+    void pinnedIdleStatus_perMessageTlsLifecycle() throws Exception {
+        try (AnnotationConfigApplicationContext ctx = minimalContext()) {
+            PrivateChatController controller = loadPrivateChatController(ctx);
+            PrivateChatService service = mock(PrivateChatService.class);
+            when(service.isRunning()).thenReturn(true);
+            when(service.hasPinnedPeerIdentity("peer-1")).thenReturn(true);
+            when(service.hasPinnedPeerIdentity("peer-2")).thenReturn(false);
+            setControllerService(controller, service);
+
+            java.lang.reflect.Method installListener =
+                    PrivateChatController.class.getDeclaredMethod(
+                            "createViewObserver", PrivateChatService.class);
+            installListener.setAccessible(true);
+            onFxThread(() -> {
+                installListener.invoke(controller, service);
+                return null;
+            });
+            PrivateChatService.StatusListener listener = controllerField(
+                    controller, "installedListener", PrivateChatService.StatusListener.class);
+            Label badge = controllerLabel(controller, "securityBadgeLabel");
+            Label presenceLabel = controllerLabel(controller, "presenceLabel");
+
+            presenceStub.setStatus(new PeerStatus(
+                    "peer-1", "Alice", "192.168.1.10", 5000, 5001, 8080, true, 1L));
+            presenceStub.setStatus(new PeerStatus(
+                    "peer-2", "Bob", "192.168.1.11", 5000, 5001, 8080, true, 2L));
+
+            // Pinned recipient, no TLS socket: simple verified badge; presence
+            // stays "Online" and identity is carried by the badge instead.
+            onFxThread(() -> {
+                controller.setRecipient("peer-1", "Alice");
+                return null;
+            });
+            assertThat(badge.getText()).isEqualTo("Certificate Verified");
+            assertThat(presenceLabel.getText()).isEqualTo("Online");
+
+            // Active TLS transfer: badge shows TLS 1.3 Active and re-evaluating
+            // the pinned badge must not clear tlsChannelOpen or downgrade it.
+            javax.net.ssl.SSLSocket socket = mock(javax.net.ssl.SSLSocket.class);
+            when(socket.getInetAddress()).thenReturn(java.net.InetAddress.getByName("192.168.1.11"));
+            when(socket.getPort()).thenReturn(5001);
+            onFxThread(() -> {
+                listener.onConnectionOpened(socket);
+                return null;
+            });
+            assertThat(controllerField(controller, "tlsChannelOpen", Boolean.class)).isTrue();
+            assertThat(badge.getText()).isEqualTo("TLS 1.3 Active • Verifying Peer");
+
+            java.lang.reflect.Method updateBadge =
+                    PrivateChatController.class.getDeclaredMethod("updateIdentityBadgeForSelectedRecipient");
+            updateBadge.setAccessible(true);
+            onFxThread(() -> {
+                updateBadge.invoke(controller);
+                return null;
+            });
+            assertThat(controllerField(controller, "tlsChannelOpen", Boolean.class)).isTrue();
+            assertThat(badge.getText()).isEqualTo("TLS 1.3 Active • Verifying Peer");
+
+            onFxThread(() -> {
+                listener.onPeerIdentityVerified(socket, "peer-1", "fingerprint");
+                return null;
+            });
+            assertThat(badge.getText()).isEqualTo("TLS 1.3 Active • Certificate Verified");
+
+            // Socket closes after the transfer: back to honest idle-pinned state.
+            onFxThread(() -> {
+                listener.onConnectionClosed(socket);
+                return null;
+            });
+            assertThat(controllerField(controller, "tlsChannelOpen", Boolean.class)).isFalse();
+            assertThat(badge.getText()).isEqualTo("Certificate Verified");
+
+            // Unpinned recipient keeps the honest pending/unverified states.
+            onFxThread(() -> {
+                controller.setRecipient("peer-2", "Bob");
+                return null;
+            });
+            assertThat(badge.getText()).isEqualTo("Identity Not Verified");
+            assertThat(presenceLabel.getText()).isEqualTo("Online");
+
+            // Switching back restores the pinned idle state.
+            onFxThread(() -> {
+                controller.setRecipient("peer-1", "Alice");
+                return null;
+            });
+            assertThat(badge.getText()).isEqualTo("Certificate Verified");
+            controller.dispose();
+        }
+    }
+
+    @Test
+    @DisplayName("history reload renders persisted createdAt timestamps in local time")
+    void historyReload_showsPersistedTimestamps() throws Exception {
+        try (AnnotationConfigApplicationContext ctx = minimalContext()) {
+            com.sharewithus.transfer.PrivateMessageHistoryRepository repo =
+                    mock(com.sharewithus.transfer.PrivateMessageHistoryRepository.class);
+            when(repo.save(org.mockito.ArgumentMatchers.any())).thenAnswer(inv -> inv.getArgument(0));
+            PrivateMessageHistoryService realHistory =
+                    new PrivateMessageHistoryService(repo);
+            com.sharewithus.transfer.PrivateMessageHistory sent =
+                    realHistory.recordPending("user-1", "peer-9", "old sent message");
+            when(repo.findById(sent.getId()))
+                    .thenReturn(java.util.Optional.of(sent));
+            realHistory.markSent(sent.getId());
+            com.sharewithus.transfer.PrivateMessageHistory received =
+                    realHistory.recordReceived("peer-9", "user-1", "old received message");
+            Instant sentAt = Instant.parse("2024-03-04T05:06:07Z");
+            Instant receivedAt = Instant.parse("2024-03-04T06:07:08Z");
+            setHistoryCreatedAt(sent, sentAt);
+            setHistoryCreatedAt(received, receivedAt);
+
+            PrivateMessageHistoryService history = mock(PrivateMessageHistoryService.class);
+            when(history.loadConversation("user-1", "peer-9"))
+                    .thenReturn(java.util.List.of(sent, received));
+            ctx.getBeanFactory().registerSingleton("privateMessageHistoryService", history);
+
+            PrivateChatController controller = loadPrivateChatController(ctx);
+            presenceStub.setStatus(new PeerStatus(
+                    "peer-9", "Carol", "192.168.1.20", 5000, 5001, 8080, true, 1L));
+            onFxThread(() -> {
+                controller.setRecipient("peer-9", "Carol");
+                return null;
+            });
+
+            javafx.scene.layout.VBox box = controllerField(
+                    controller, "messagesContainer", javafx.scene.layout.VBox.class);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (box.getChildren().stream().filter(HBox.class::isInstance).count() < 2
+                    && System.nanoTime() < deadline) {
+                Thread.sleep(10);
+            }
+            java.util.List<javafx.scene.Node> rows = box.getChildren().stream()
+                    .filter(HBox.class::isInstance).toList();
+            assertThat(rows).hasSize(2);
+
+            String expectedSent = sentAt.atZone(java.time.ZoneId.systemDefault())
+                    .toLocalTime().format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"));
+            String expectedReceived = receivedAt.atZone(java.time.ZoneId.systemDefault())
+                    .toLocalTime().format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"));
+            Label sentMeta = bubbleMetaLabel(rows.get(0));
+            Label receivedMeta = bubbleMetaLabel(rows.get(1));
+            assertThat(sentMeta.getText()).startsWith("You · ")
+                    .contains(expectedSent).contains("Acknowledged")
+                    .doesNotContain("certificate").doesNotContain("Certificate");
+            assertThat(receivedMeta.getText()).startsWith("Peer · ")
+                    .contains(expectedReceived).contains("Received")
+                    .doesNotContain("certificate").doesNotContain("Certificate");
+            controller.dispose();
+        }
+    }
+
+    @Test
+    @DisplayName("sent message shows sender and timestamp immediately and keeps them after ACK")
+    void sentMessage_showsTimestampImmediatelyAndAfterAck() throws Exception {
+        try (AnnotationConfigApplicationContext ctx = minimalContext()) {
+            PrivateChatController controller = loadPrivateChatController(ctx);
+            PrivateChatService service = mock(PrivateChatService.class);
+            when(service.isRunning()).thenReturn(true);
+            when(service.hasPinnedPeerIdentity("peer-1")).thenReturn(true);
+            when(service.sendPrivateText(
+                    org.mockito.ArgumentMatchers.anyString(),
+                    org.mockito.ArgumentMatchers.eq("peer-1"),
+                    org.mockito.ArgumentMatchers.anyString(),
+                    org.mockito.ArgumentMatchers.any()))
+                    .thenReturn(CompletableFuture.completedFuture(
+                            new PrivateChatService.TransferResult(
+                                    com.sharewithus.transfer.PrivateFrame.AckStatus.SUCCESS,
+                                    2, "ok")));
+            setControllerService(controller, service);
+
+            com.sharewithus.transfer.PrivateMessageHistoryRepository repo =
+                    mock(com.sharewithus.transfer.PrivateMessageHistoryRepository.class);
+            when(repo.save(org.mockito.ArgumentMatchers.any()))
+                    .thenAnswer(inv -> inv.getArgument(0));
+            PrivateMessageHistoryService realHistory = new PrivateMessageHistoryService(repo);
+            com.sharewithus.transfer.PrivateMessageHistory pending =
+                    realHistory.recordPending("user-1", "peer-1", "hello");
+            PrivateMessageHistoryService history = mock(PrivateMessageHistoryService.class);
+            when(history.recordPending("user-1", "peer-1", "hello")).thenReturn(pending);
+            ctx.getBeanFactory().registerSingleton("privateMessageHistoryService", history);
+
+            presenceStub.setStatus(new PeerStatus(
+                    "peer-1", "Alice", "192.168.1.10", 5000, 5001, 8080, true, 1L));
+            onFxThread(() -> {
+                controller.setRecipient("peer-1", "Alice");
+                return null;
+            });
+            javafx.scene.control.TextArea input = controllerField(
+                    controller, "messageInput", javafx.scene.control.TextArea.class);
+            onFxThread(() -> {
+                input.setText("hello");
+                java.lang.reflect.Method send =
+                        PrivateChatController.class.getDeclaredMethod("handleSend");
+                send.setAccessible(true);
+                send.invoke(controller);
+                return null;
+            });
+
+            javafx.scene.layout.VBox box = controllerField(
+                    controller, "messagesContainer", javafx.scene.layout.VBox.class);
+            java.util.List<javafx.scene.Node> rows = box.getChildren().stream()
+                    .filter(HBox.class::isInstance).toList();
+            assertThat(rows).hasSize(1);
+            Label meta = bubbleMetaLabel(rows.get(0));
+            // Timestamp is present immediately — sender, local time, pending status.
+            assertThat(meta.getText()).matches("You · \\d{2}:\\d{2} · .+");
+
+            // After the ACK completes the status updates but sender+time remain.
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!meta.getText().contains("Acknowledged")
+                    && System.nanoTime() < deadline) {
+                Thread.sleep(10);
+            }
+            assertThat(meta.getText()).contains("Acknowledged")
+                    .matches("You · \\d{2}:\\d{2} · .+");
+            controller.dispose();
+        }
+    }
+
+    @Test
+    @DisplayName("every new message or file card scrolls the feed to the latest")
+    void messageScroll_alwaysReturnsToBottom() throws Exception {
+        try (AnnotationConfigApplicationContext ctx = minimalContext()) {
+            AtomicReference<PrivateChatController> ctrlRef = new AtomicReference<>();
+            AtomicReference<Parent> rootRef = new AtomicReference<>();
+            onFxThread(() -> {
+                try {
+                    javafx.fxml.FXMLLoader loader = new javafx.fxml.FXMLLoader(
+                            getClass().getResource("/fxml/PrivateChatView.fxml"));
+                    loader.setControllerFactory(ctx::getBean);
+                    rootRef.set(loader.load());
+                    ctrlRef.set((PrivateChatController) loader.getController());
+                } catch (java.io.IOException e) {
+                    throw new IllegalStateException(e);
+                }
+                return null;
+            });
+            PrivateChatController controller = ctrlRef.get();
+            javafx.scene.control.ScrollPane scroll = findScrollPane(rootRef.get());
+            java.lang.reflect.Method addBubble =
+                    PrivateChatController.class.getDeclaredMethod(
+                            "addMessageBubble", String.class, boolean.class, String.class);
+            addBubble.setAccessible(true);
+            java.io.File tempFile = java.io.File.createTempFile("chat-scroll", ".txt");
+            tempFile.deleteOnExit();
+            java.lang.reflect.Method addFileCard =
+                    PrivateChatController.class.getDeclaredMethod(
+                            "addReceivedFileCard", PrivateChatService.ReceivedFileSummary.class);
+            addFileCard.setAccessible(true);
+
+            // Scrolled up reading history: incoming message still returns to bottom.
+            onFxThread(() -> {
+                scroll.setVvalue(0.4);
+                try {
+                    addBubble.invoke(controller, "incoming while reading", false, "Received");
+                } catch (java.lang.reflect.InvocationTargetException e) {
+                    throw new IllegalStateException(e.getCause());
+                }
+                return null;
+            });
+            assertThat(awaitVValue(scroll, 1.0)).isTrue();
+
+            // Scrolled up again: a sent message also returns to bottom.
+            onFxThread(() -> {
+                scroll.setVvalue(0.3);
+                try {
+                    addBubble.invoke(controller, "just sent", true, "Acknowledged");
+                } catch (java.lang.reflect.InvocationTargetException e) {
+                    throw new IllegalStateException(e.getCause());
+                }
+                return null;
+            });
+            assertThat(awaitVValue(scroll, 1.0)).isTrue();
+
+            // File cards scroll to bottom as well.
+            onFxThread(() -> {
+                scroll.setVvalue(0.2);
+                try {
+                    addFileCard.invoke(controller, new PrivateChatService.ReceivedFileSummary(
+                            tempFile.toPath(), tempFile.getName(), "ab".repeat(32), "tx-1"));
+                } catch (java.lang.reflect.InvocationTargetException e) {
+                    throw new IllegalStateException(e.getCause());
+                }
+                return null;
+            });
+            assertThat(awaitVValue(scroll, 1.0)).isTrue();
+            controller.dispose();
+        }
+    }
+
+    private static boolean awaitVValue(javafx.scene.control.ScrollPane scroll, double expected)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (System.nanoTime() < deadline) {
+            if (scroll.getVvalue() == expected) {
+                return true;
+            }
+            Thread.sleep(10);
+        }
+        return false;
+    }
+
+    private static void setHistoryCreatedAt(
+            com.sharewithus.transfer.PrivateMessageHistory record, Instant createdAt)
+            throws Exception {
+        java.lang.reflect.Field field =
+                com.sharewithus.transfer.PrivateMessageHistory.class.getDeclaredField("createdAt");
+        field.setAccessible(true);
+        field.set(record, createdAt);
+    }
+
+    private static Label bubbleMetaLabel(javafx.scene.Node rowNode) {
+        javafx.scene.layout.HBox row = (javafx.scene.layout.HBox) rowNode;
+        javafx.scene.layout.VBox bubbleBox = (javafx.scene.layout.VBox) row.getChildren().get(0);
+        return (Label) bubbleBox.getChildren().get(1);
+    }
+
+    @Test
     @DisplayName("verified private-file callback saves a user-scoped SavedItem off the FX thread")
     void receivedPrivateFile_savesToSavedArea() throws Exception {
         AtomicReference<String> savedUserId = new AtomicReference<>();
@@ -827,24 +1121,23 @@ class PrivateChatViewRegistrarTest {
             PrivateChatService service = mock(PrivateChatService.class);
             setControllerService(controller, service);
             java.lang.reflect.Method install = PrivateChatController.class
-                    .getDeclaredMethod("installServiceListener", PrivateChatService.class);
+                    .getDeclaredMethod("createViewObserver", PrivateChatService.class);
             install.setAccessible(true);
             install.invoke(controller, service);
 
-            ArgumentCaptor<PrivateChatService.StatusListener> listenerCaptor =
-                    ArgumentCaptor.forClass(PrivateChatService.StatusListener.class);
-            verify(service).setStatusListener(listenerCaptor.capture());
+            PrivateChatService.StatusListener installedListener = controllerField(
+                    controller, "installedListener", PrivateChatService.StatusListener.class);
             javax.net.ssl.SSLSocket verifiedSocket = mock(javax.net.ssl.SSLSocket.class);
             onFxThread(() -> {
                 controller.setRecipient("peer-1", "Alice");
-                listenerCaptor.getValue().onPeerIdentityVerified(
+                installedListener.onPeerIdentityVerified(
                         verifiedSocket, "peer-1", "fingerprint");
                 return null;
             });
             CountDownLatch statusUpdated = awaitLabelText(
                     controllerLabel(controller, "connectionStatusLabel"), "saved to the Saved Area");
 
-            Thread worker = new Thread(() -> listenerCaptor.getValue()
+            Thread worker = new Thread(() -> installedListener
                     .onPrivateFileReceived(verifiedSocket, new PrivateChatService.ReceivedFileSummary(
                             publishedPath, "received-private.txt", sha256, transferId)));
             worker.start();
@@ -891,7 +1184,11 @@ class PrivateChatViewRegistrarTest {
             PrivateChatController controller = loadPrivateChatController(ctx);
             presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
                     "recipient-42", "Alice", "10.20.30.40", 5000, 5001, 8080, true, 1L));
-            onFxThread(() -> { controller.setRecipient("recipient-42", "Alice"); return null; });
+            onFxThread(() -> {
+                controller.setRecipient("recipient-42", "Alice",
+                        com.sharewithus.transfer.PrivateChatInitiationContext.ROOM_PRIVATE_DM);
+                return null;
+            });
 
             invokeConnect(controller);
 
@@ -903,9 +1200,8 @@ class PrivateChatViewRegistrarTest {
 
             assertThat(requestedUserId.get()).isEqualTo("recipient-42");
             assertThat(lookupRanOnFxThread).isFalse();
-            assertThat(controllerLabel(controller, "peerEndpointLabel").getText())
-                    .isEqualTo("Endpoint: 10.20.30.40:5001");
-            assertThat(controllerLabel(controller, "peerEndpointLabel").isVisible()).isTrue();
+            assertThat(controllerLabel(controller, "connectionStatusLabel").getText())
+                    .contains("10.20.30.40:5001");
             javafx.scene.control.Button sendButton =
                     (javafx.scene.control.Button) controllerField(
                             controller, "privateChatRoot", Parent.class).lookup("#sendP2PButton");
@@ -935,70 +1231,79 @@ class PrivateChatViewRegistrarTest {
     }
 
     @Test
-    @DisplayName("a successful lookup is rejected when current presence says the recipient is offline")
-    void peerLookup_offlinePresencePreventsUsingStaleEndpoint() throws Exception {
+    @DisplayName("room lookup uses its endpoint even when presence is offline")
+    void peerLookup_usesGatewayEndpointWithoutPresenceOverride() throws Exception {
         PeerLookupGateway gateway = userId ->
                 CompletableFuture.completedFuture(new PeerEndpoint("192.168.1.10", 5001));
         try (AnnotationConfigApplicationContext ctx = minimalContext(gateway)) {
             PrivateChatController controller = loadPrivateChatController(ctx);
             presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
                     "peer-target", "Alice", "192.168.1.10", 5000, 5001, 8080, false, 1L));
-            onFxThread(() -> { controller.setRecipient("peer-target", "Alice"); return null; });
+            onFxThread(() -> {
+                controller.setRecipient("peer-target", "Alice",
+                        com.sharewithus.transfer.PrivateChatInitiationContext.ROOM_PRIVATE_DM);
+                return null;
+            });
             Label statusLabel = controllerLabel(controller, "connectionStatusLabel");
-            CountDownLatch statusUpdated = awaitLabelText(statusLabel, "Recipient is offline");
+            CountDownLatch statusUpdated = awaitLabelText(statusLabel, "Endpoint resolved via room lookup");
 
             invokeConnect(controller);
 
             assertThat(statusUpdated.await(5, TimeUnit.SECONDS)).isTrue();
             onFxThread(() -> null);
-            assertThat(controllerLabel(controller, "peerEndpointLabel").getText())
-                    .isEqualTo("Endpoint: unavailable");
+            assertThat(statusLabel.getText()).contains("192.168.1.10:5001");
             controller.dispose();
         }
     }
 
     @Test
-    @DisplayName("a cached lookup endpoint is rejected when it does not match live presence")
-    void peerLookup_cachedEndpointCannotProveCurrentAvailability() throws Exception {
+    @DisplayName("room lookup endpoint is not replaced by a different presence endpoint")
+    void peerLookup_presenceDoesNotReplaceGatewayEndpoint() throws Exception {
         PeerLookupGateway gateway = userId ->
                 CompletableFuture.completedFuture(new PeerEndpoint("192.168.1.9", 5001));
         try (AnnotationConfigApplicationContext ctx = minimalContext(gateway)) {
             PrivateChatController controller = loadPrivateChatController(ctx);
             presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
                     "peer-target", "Alice", "192.168.1.10", 5000, 5001, 8080, true, 1L));
-            onFxThread(() -> { controller.setRecipient("peer-target", "Alice"); return null; });
+            onFxThread(() -> {
+                controller.setRecipient("peer-target", "Alice",
+                        com.sharewithus.transfer.PrivateChatInitiationContext.ROOM_PRIVATE_DM);
+                return null;
+            });
             Label statusLabel = controllerLabel(controller, "connectionStatusLabel");
             CountDownLatch statusUpdated =
-                    awaitLabelText(statusLabel, "does not match current peer presence");
+                    awaitLabelText(statusLabel, "Endpoint resolved via room lookup");
 
             invokeConnect(controller);
 
             assertThat(statusUpdated.await(5, TimeUnit.SECONDS)).isTrue();
             onFxThread(() -> null);
-            assertThat(controllerLabel(controller, "peerEndpointLabel").getText())
-                    .isEqualTo("Endpoint: unavailable");
+            assertThat(statusLabel.getText()).contains("192.168.1.9:5001");
             controller.dispose();
         }
     }
 
     @Test
-    @DisplayName("a lookup result without current presence is not used to connect")
-    void peerLookup_requiresCurrentPresenceForAvailability() throws Exception {
+    @DisplayName("room lookup works without current presence data")
+    void peerLookup_doesNotRequireCurrentPresenceForResolution() throws Exception {
         PeerLookupGateway gateway = userId ->
                 CompletableFuture.completedFuture(new PeerEndpoint("192.168.1.10", 5001));
         try (AnnotationConfigApplicationContext ctx = minimalContext(gateway)) {
             PrivateChatController controller = loadPrivateChatController(ctx);
-            onFxThread(() -> { controller.setRecipient("peer-target", "Alice"); return null; });
+            onFxThread(() -> {
+                controller.setRecipient("peer-target", "Alice",
+                        com.sharewithus.transfer.PrivateChatInitiationContext.ROOM_PRIVATE_DM);
+                return null;
+            });
             Label statusLabel = controllerLabel(controller, "connectionStatusLabel");
             CountDownLatch statusUpdated =
-                    awaitLabelText(statusLabel, "Current peer presence unavailable");
+                    awaitLabelText(statusLabel, "Endpoint resolved via room lookup");
 
             invokeConnect(controller);
 
             assertThat(statusUpdated.await(5, TimeUnit.SECONDS)).isTrue();
             onFxThread(() -> null);
-            assertThat(controllerLabel(controller, "peerEndpointLabel").getText())
-                    .isEqualTo("Endpoint: unavailable");
+            assertThat(statusLabel.getText()).contains("192.168.1.10:5001");
             controller.dispose();
         }
     }
@@ -1009,7 +1314,11 @@ class PrivateChatViewRegistrarTest {
             PrivateChatController controller = loadPrivateChatController(ctx);
             presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
                     "peer-target", "Alice", "192.168.1.10", 5000, 5001, 8080, true, 1L));
-            onFxThread(() -> { controller.setRecipient("peer-target", "Alice"); return null; });
+            onFxThread(() -> {
+                controller.setRecipient("peer-target", "Alice",
+                        com.sharewithus.transfer.PrivateChatInitiationContext.ROOM_PRIVATE_DM);
+                return null;
+            });
             Label statusLabel = controllerLabel(controller, "connectionStatusLabel");
             CountDownLatch statusUpdated = awaitLabelText(statusLabel, expectedStatus);
 
@@ -1018,8 +1327,6 @@ class PrivateChatViewRegistrarTest {
             assertThat(statusUpdated.await(5, TimeUnit.SECONDS)).isTrue();
             onFxThread(() -> null);
             assertThat(statusLabel.getText()).contains(expectedStatus);
-            assertThat(controllerLabel(controller, "peerEndpointLabel").getText())
-                    .isEqualTo("Endpoint: unavailable");
             controller.dispose();
         }
     }
@@ -1036,18 +1343,26 @@ class PrivateChatViewRegistrarTest {
 
         try (AnnotationConfigApplicationContext ctx = minimalContext(gateway)) {
             PrivateChatController controller = loadPrivateChatController(ctx);
-            onFxThread(() -> { controller.setRecipient("peer-old", "Old peer"); return null; });
+            onFxThread(() -> {
+                controller.setRecipient("peer-old", "Old peer",
+                        com.sharewithus.transfer.PrivateChatInitiationContext.ROOM_PRIVATE_DM);
+                return null;
+            });
             invokeConnect(controller);
             assertThat(lookupCalled.await(5, TimeUnit.SECONDS)).isTrue();
 
             presenceStub.setStatus(new com.sharewithus.discovery.model.PeerStatus(
                     "peer-new", "New peer", "192.168.1.22", 5000, 5001, 8080, true, 2L));
-            onFxThread(() -> { controller.setRecipient("peer-new", "New peer"); return null; });
+            onFxThread(() -> {
+                controller.setRecipient("peer-new", "New peer",
+                        com.sharewithus.transfer.PrivateChatInitiationContext.ROOM_PRIVATE_DM);
+                return null;
+            });
             pendingLookup.complete(new PeerEndpoint("10.20.30.40", 5001));
             onFxThread(() -> null);
 
-            assertThat(controllerLabel(controller, "peerEndpointLabel").getText())
-                    .isEqualTo("Endpoint: 192.168.1.22:5001");
+            assertThat(controllerLabel(controller, "connectionStatusLabel").getText())
+                    .doesNotContain("10.20.30.40:5001");
             controller.dispose();
         }
     }
@@ -1082,16 +1397,10 @@ class PrivateChatViewRegistrarTest {
             presenceField.setAccessible(true);
             javafx.scene.control.Label presenceLabel =
                     (javafx.scene.control.Label) presenceField.get(controller);
-            java.lang.reflect.Field endpointField =
-                    PrivateChatController.class.getDeclaredField("peerEndpointLabel");
-            endpointField.setAccessible(true);
-            javafx.scene.control.Label endpointLabel =
-                    (javafx.scene.control.Label) endpointField.get(controller);
 
             onFxThread(() -> { controller.setRecipient("peer-1", "Alice"); return null; });
             onFxThread(() -> { controller.refreshPresenceForTest(); return null; });
             assertThat(presenceLabel.getText()).isEqualTo("Presence: unavailable");
-            assertThat(endpointLabel.getText()).isEqualTo("Endpoint: unavailable");
 
             controller.dispose();
         }
@@ -1128,11 +1437,11 @@ class PrivateChatViewRegistrarTest {
 
             try {
                 // Initial state.
-                assertThat(liveBadge.getText()).isEqualTo("Security Pending • Identity Unverified");
+                assertThat(liveBadge.getText()).isEqualTo("Identity Not Verified");
 
                 // TLS open -> badge reflects channel only.
                 onFxThread(() -> { c.setTlsStatus("open"); return null; });
-                assertThat(liveBadge.getText()).isEqualTo("TLS Channel Open • Verifying Peer");
+                assertThat(liveBadge.getText()).isEqualTo("TLS 1.3 Active • Verifying Peer");
 
                 // Transfer/status text must NOT alter the badge.
                 onFxThread(() -> {
@@ -1142,13 +1451,13 @@ class PrivateChatViewRegistrarTest {
                     c.setConnectionStatusPublic("Protocol error");
                     return null;
                 });
-                assertThat(liveBadge.getText()).isEqualTo("TLS Channel Open • Verifying Peer");
+                assertThat(liveBadge.getText()).isEqualTo("TLS 1.3 Active • Verifying Peer");
 
                 // Ambiguous "not open" must not produce an open badge.
                 onFxThread(() -> { c.setTlsStatus("closed"); return null; });
-                assertThat(liveBadge.getText()).isEqualTo("Direct P2P • Disconnected");
+                assertThat(liveBadge.getText()).isEqualTo("Identity Not Verified");
                 onFxThread(() -> { c.setTlsStatus("not open"); return null; });
-                assertThat(liveBadge.getText()).isEqualTo("Security Pending • Identity Unverified");
+                assertThat(liveBadge.getText()).isEqualTo("Identity Not Verified");
 
                 // Send stays disabled throughout.
                 assertThat(sendButton.isDisabled()).isTrue();
@@ -1188,7 +1497,7 @@ class PrivateChatViewRegistrarTest {
                     c.onConnectAttemptFailed();
                     return null;
                 });
-                assertThat(liveBadge.getText()).isEqualTo("TLS Channel Open • Verifying Peer");
+                assertThat(liveBadge.getText()).isEqualTo("TLS 1.3 Active • Verifying Peer");
 
                 // No channel open, attempt fails: badge honestly drops.
                 onFxThread(() -> {
@@ -1197,7 +1506,7 @@ class PrivateChatViewRegistrarTest {
                     c.onConnectAttemptFailed();
                     return null;
                 });
-                assertThat(liveBadge.getText()).isEqualTo("Direct P2P • Disconnected");
+                assertThat(liveBadge.getText()).isEqualTo("Identity Not Verified");
             } finally {
                 c.dispose();
             }
@@ -1302,7 +1611,9 @@ class PrivateChatViewRegistrarTest {
         });
 
         assertThat(selection.consume())
-                .isEqualTo(new PrivateChatRecipientSelection.Selection("peer-9", "Carol"));
+                .isEqualTo(new PrivateChatRecipientSelection.Selection(
+                        "peer-9", "Carol",
+                        com.sharewithus.transfer.PrivateChatInitiationContext.ROOM_PRIVATE_DM));
         verify(shellHost).navigateTo(ShellSection.DIRECT_CHATS);
     }
 
@@ -1454,6 +1765,93 @@ class PrivateChatViewRegistrarTest {
                 return null;
             });
             assertThat(host.getActiveSection()).isEqualTo(ShellSection.DISCOVERY);
+        }
+    }
+
+    @Test
+    @DisplayName("approving Peer B's certificate opens Peer B's chat, not the open Peer A chat")
+    void approvedPeerTrust_navigatesToApprovedPeer() throws Exception {
+        try (AnnotationConfigApplicationContext ctx = minimalContext()) {
+            PrivateChatRecipientSelection selection =
+                    ctx.getBean(PrivateChatRecipientSelection.class);
+            ShellViewRegistry shell = new ShellViewRegistry();
+            @SuppressWarnings("unchecked")
+            ObjectProvider<ShellHost> shellHostProvider =
+                    (ObjectProvider<ShellHost>) mock(ObjectProvider.class);
+            @SuppressWarnings("unchecked")
+            ObjectProvider<PrivateChatRecipientSelection> selectionProvider =
+                    (ObjectProvider<PrivateChatRecipientSelection>) mock(ObjectProvider.class);
+            @SuppressWarnings("unchecked")
+            ObjectProvider<PresenceService> presenceLookup =
+                    (ObjectProvider<PresenceService>) mock(ObjectProvider.class);
+            when(shellHostProvider.getIfAvailable()).thenReturn(shell);
+            when(selectionProvider.getIfAvailable()).thenReturn(selection);
+            when(presenceLookup.getIfAvailable()).thenReturn(presenceStub);
+            FxPeerTrustApprovalHandler handler = new FxPeerTrustApprovalHandler(
+                    selectionProvider, shellHostProvider, presenceLookup);
+
+            presenceStub.setStatus(new PeerStatus(
+                    "peer-b", "Bob", "192.168.1.11", 5000, 5001, 8080, true, 1L));
+            // Peer A is the currently selected chat recipient.
+            selection.set("peer-a", "Alice");
+            shell.navigateTo(ShellSection.DIRECT_CHATS);
+
+            onFxThread(() -> {
+                handler.openApprovedPeerChat("peer-b");
+                return null;
+            });
+
+            PrivateChatRecipientSelection.PendingNavigation nav =
+                    selection.consumeNavigation();
+            assertThat(nav).isNotNull();
+            assertThat(nav.selection().userId()).isEqualTo("peer-b");
+            assertThat(nav.selection().displayName()).isEqualTo("Bob");
+            assertThat(nav.returnSection()).isEqualTo(ShellSection.DIRECT_CHATS);
+            assertThat(shell.getActiveSection()).isEqualTo(ShellSection.DIRECT_CHATS);
+            // Peer A's pending selection was replaced, not duplicated.
+            assertThat(selection.consumeNavigation()).isNull();
+        }
+    }
+
+    @Test
+    @DisplayName("trust approval future navigates only on explicit accept, never on reject")
+    void trustApproval_futureCompletionDrivesNavigation() throws Exception {
+        try (AnnotationConfigApplicationContext ctx = minimalContext()) {
+            PrivateChatRecipientSelection selection =
+                    ctx.getBean(PrivateChatRecipientSelection.class);
+            ShellViewRegistry shell = new ShellViewRegistry();
+            @SuppressWarnings("unchecked")
+            ObjectProvider<ShellHost> shellHostProvider =
+                    (ObjectProvider<ShellHost>) mock(ObjectProvider.class);
+            @SuppressWarnings("unchecked")
+            ObjectProvider<PrivateChatRecipientSelection> selectionProvider =
+                    (ObjectProvider<PrivateChatRecipientSelection>) mock(ObjectProvider.class);
+            @SuppressWarnings("unchecked")
+            ObjectProvider<PresenceService> presenceLookup =
+                    (ObjectProvider<PresenceService>) mock(ObjectProvider.class);
+            when(shellHostProvider.getIfAvailable()).thenReturn(shell);
+            when(selectionProvider.getIfAvailable()).thenReturn(selection);
+            when(presenceLookup.getIfAvailable()).thenReturn(null);
+            FxPeerTrustApprovalHandler handler = new FxPeerTrustApprovalHandler(
+                    selectionProvider, shellHostProvider, presenceLookup);
+
+            CompletableFuture<Boolean> rejected = handler.requestPeerTrust(
+                    "peer-x", "fingerprint", null);
+            rejected.complete(false);
+            onFxThread(() -> null);
+            assertThat(selection.consumeNavigation()).isNull();
+
+            CompletableFuture<Boolean> accepted = handler.requestPeerTrust(
+                    "peer-y", "fingerprint", null);
+            accepted.complete(true);
+            onFxThread(() -> null);
+            PrivateChatRecipientSelection.PendingNavigation nav =
+                    selection.consumeNavigation();
+            assertThat(nav).isNotNull();
+            assertThat(nav.selection().userId()).isEqualTo("peer-y");
+            // No presence entry: falls back to the claimed user ID as the name.
+            assertThat(nav.selection().displayName()).isEqualTo("peer-y");
+            assertThat(shell.getActiveSection()).isEqualTo(ShellSection.DIRECT_CHATS);
         }
     }
 }
